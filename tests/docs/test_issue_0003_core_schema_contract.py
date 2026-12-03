@@ -142,6 +142,7 @@ def main() -> None:
         "objects",
         "mailbox_memberships",
         "mailbox_uid_state",
+        "mailbox_identities",
         "message_flags",
         "message_keywords",
         "message_facts",
@@ -180,6 +181,12 @@ def main() -> None:
         sections,
         "## Required Materialized Schema Objects",
         r"`mailbox_memberships`.*referencing\s+`messages\.message_id` and `mailboxes\.mailbox_id`",
+    )
+    assert_section_matches(
+        sections,
+        "## Required Materialized Schema Objects",
+        r"`mailbox_identities`.*`mailboxes\.mailbox_id` or\s+"
+        r"`derived_views\.view_id`.*unique\s+`mailbox_guid`",
     )
     assert_section_matches(
         sections,

@@ -35,6 +35,7 @@ REQUIRED_EVENTS = [
     "MembershipsCopied",
     "MembershipsMoved",
     "MembershipsExpunged",
+    "MailboxIdentityAssigned",
 ]
 
 

@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted for issue #337.
+Accepted for issue #337. Amended by issue #367 (mailbox GUIDs).
 
 ## Scope
 
@@ -13,9 +13,17 @@ once issue #337 adds it.
 
 ## Purpose
 
-WyreBox uses libchronoid only to generate and parse the UUIDv7 storage
-identifier written into the journal and object store markers by
-`wyreboxd --initialize-storage`.
+WyreBox uses libchronoid only to generate and parse UUIDv7 values in
+`wyreboxd`:
+
+- the storage identifier written into the journal and object store markers by
+  `wyreboxd --initialize-storage`; and
+- mailbox GUIDs minted for ordinary mailboxes and derived views
+  (`docs/adr/0008-daemon-minted-mailbox-guid.md`). The minter receives its UUID
+  generator as an injected function, so only `wyreboxd` wires libchronoid into
+  it and tests use a deterministic generator. The Dovecot module parses the
+  canonical GUID text without libchronoid. Specified by ADR 0008; implemented by
+  issue #367 follow-ups.
 
 ## Acquisition
 

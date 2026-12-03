@@ -724,6 +724,12 @@ test(
 )
 
 test(
+  'docs issue 0367 daemon minted mailbox guid adr',
+  python,
+  args: files('tests/docs/test_issue_0367_mailbox_guid_adr.py'),
+)
+
+test(
   'docs issue 0315 postfix dovecot imap e2e docs',
   python,
   args: files('tests/docs/test_issue_0315_postfix_dovecot_imap_e2e_docs.py'),

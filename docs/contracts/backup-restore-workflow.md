@@ -65,6 +65,13 @@ store; markers from different installations make `wyreboxd` exit with
 and `storage is not initialized` until `wyreboxd --initialize-storage` adopts
 the restored journal and objects under a new storage ID.
 
+Mailbox GUIDs live in the journal as `MailboxIdentityAssigned` records, so a
+catalog rebuilt from a restored journal reproduces them. Restoring an earlier
+journal prefix drops identities appended after it; the next start adopts those
+mailboxes again under new GUIDs, which Dovecot clients observe as new mailbox
+identities (`docs/adr/0008-daemon-minted-mailbox-guid.md`). Specified by ADR
+0008; implemented by issue #367 follow-ups.
+
 Delivery materialization holds are not persisted; `wyreboxd` rediscovers them
 after a restore.
 

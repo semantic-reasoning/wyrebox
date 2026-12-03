@@ -133,6 +133,11 @@ steps are complete:
 - durable raw object-store commit of the canonical original payload; and
 - durable append of the corresponding mutation journal entry.
 
+When the account INBOX has no mailbox GUID yet, `wyreboxd` first appends a
+durable `MailboxIdentityAssigned` record; if that append fails, the delivery
+is a temporary failure (`docs/adr/0008-daemon-minted-mailbox-guid.md`).
+Specified by ADR 0008; implemented by issue #367 follow-ups.
+
 The delivery ingestion success response includes a durable receipt with both
 `journal_offset` and `journal_sequence`, letting the caller and logs correlate
 accepted delivery with the durable mutation position.
@@ -184,6 +189,7 @@ into IMAP-visible mailbox listing results. Each returned record includes:
 - the mailbox kind, `ordinary` or `virtual`;
 - the stable identifier for that kind;
 - the stable IMAP-visible name;
+- the mailbox GUID;
 - the hierarchy delimiter;
 - attributes that distinguish selectable from non-selectable mailboxes; and
 - children or no-children attributes where the hierarchy state is known.
@@ -194,8 +200,15 @@ for IMAP serving. The selected-mailbox state includes at minimum:
 
 - mailbox kind and stable identity;
 - stable IMAP-visible name;
+- mailbox GUID;
 - `UIDVALIDITY`; and
 - `UIDNEXT`.
+
+The mailbox GUID is the UUIDv7 minted by `wyreboxd` on a write path or at
+startup (`docs/adr/0008-daemon-minted-mailbox-guid.md`); LIST and SELECT never
+mint it. A mailbox whose identity is not yet materialized is a transient state
+reported as a temporary failure, not answered with a substitute GUID.
+Specified by ADR 0008; implemented by issue #367 follow-ups.
 
 Additional Dovecot status fields, such as message counts, unseen counts,
 highest MODSEQ, special-use attributes, subscription state, or namespace policy
@@ -512,7 +525,9 @@ Dovecot `[LIMIT]`. Chunked upload is out of scope for this contract. Invalid
 RFC 5322 that cannot be parsed for required metadata is `permanent failure`.
 APPEND to an account INBOX that has not yet been materialized resolves the
 INBOX identity the same way delivery materialization does; it does not require
-a prior CREATE.
+a prior CREATE. When that INBOX has no mailbox GUID yet, APPEND first appends
+its `MailboxIdentityAssigned` record, as delivery does. Specified by ADR 0008;
+implemented by issue #367 follow-ups.
 
 MULTIAPPEND (several messages in one IMAP APPEND) is not atomic: each message
 is its own durable request. A partial commit-time failure may leave earlier
@@ -797,9 +812,9 @@ trusted tool, or Dovecot plugin acting for the requested account; other callers
 receive `permission denied`.
 
 The stream carries `MessageDelivered`, `FlagChanged`, and
-`DerivedViewMembershipChanged` events for the requested account. Audit and fact
-records are not streamed. Events never include raw message bytes, recipients,
-header metadata, or object keys.
+`DerivedViewMembershipChanged` events for the requested account. Audit, fact,
+and `MailboxIdentityAssigned` records are not streamed. Events never include
+raw message bytes, recipients, header metadata, or object keys.
 
 Each event is UTF-8 text. The first line is `wyrebox-mail-event/1`, followed by
 `key=value` lines: `offset`, `sequence`, `event_type`, `account`, then
