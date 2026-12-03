@@ -20,6 +20,15 @@ typedef enum
     WYREBOX_JOURNAL_EVENT_MEMBERSHIPS_COPIED,
     WYREBOX_JOURNAL_EVENT_MEMBERSHIPS_MOVED,
     WYREBOX_JOURNAL_EVENT_MESSAGE_APPENDED,
+    WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED,
+
+    /*
+     * The highest valid event type. An alias, not a separate value: valid
+     * types are MESSAGE_DELIVERED..LAST. Append new types before this line
+     * and point LAST at them.
+     */
+    WYREBOX_JOURNAL_EVENT_LAST =
+        WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED,
 } WyreboxJournalEventType;
 
 const char *wyrebox_journal_event_type_to_string (WyreboxJournalEventType

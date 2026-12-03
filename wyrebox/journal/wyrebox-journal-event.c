@@ -75,7 +75,15 @@ static const WyreboxJournalEventTypeDescriptor catalog[] = {
         "journal.payload.message-appended.v1",
         "Message appended to an ordinary mailbox by APPEND",
     },
+    {
+        WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED,
+        "MailboxIdentityAssigned",
+        "journal.payload.mailbox-identity-assigned.v1",
+        "Daemon-minted GUID for one mailbox or derived view",
+    },
 };
+
+G_STATIC_ASSERT (G_N_ELEMENTS (catalog) == WYREBOX_JOURNAL_EVENT_LAST + 1);
 
 void
 wyrebox_journal_event_record_clear (WyreboxJournalEventRecord *record)

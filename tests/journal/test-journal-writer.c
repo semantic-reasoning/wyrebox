@@ -27,7 +27,11 @@ static const char *canonical_event_types[] = {
     "MembershipsCopied",
     "MembershipsMoved",
     "MessageAppended",
+    "MailboxIdentityAssigned",
 };
+
+G_STATIC_ASSERT (G_N_ELEMENTS (canonical_event_types) ==
+    WYREBOX_JOURNAL_EVENT_LAST + 1);
 
 static gboolean track_fd_scoped_scan_calls = FALSE;
 static guint fd_scoped_scan_call_count = 0;
@@ -575,7 +579,7 @@ test_supports_all_canonical_event_names (void)
     g_assert_no_error (error);
 
     for (guint index = WYREBOX_JOURNAL_EVENT_MESSAGE_DELIVERED;
-        index <= WYREBOX_JOURNAL_EVENT_MESSAGE_APPENDED;
+        index <= WYREBOX_JOURNAL_EVENT_LAST;
         index++) {
         const gchar *event_type = wyrebox_journal_event_type_to_string (index);
 
@@ -595,7 +599,7 @@ test_supports_all_canonical_event_names (void)
     g_assert_cmpuint (segment_size, ==, offset);
 
     for (guint index = WYREBOX_JOURNAL_EVENT_MESSAGE_DELIVERED;
-        index <= WYREBOX_JOURNAL_EVENT_MESSAGE_APPENDED;
+        index <= WYREBOX_JOURNAL_EVENT_LAST;
         index++) {
         const gchar *event_type = wyrebox_journal_event_type_to_string (index);
 
@@ -977,6 +981,106 @@ test_recovers_partial_record_after_valid_record (void)
     assert_reader_reaches_clean_eof (root, 1);
 
     remove_tree (root);
+}
+
+static void
+append_records_for_recovery (const char *root,
+    const WyreboxJournalEventType *types, gsize n_types, guint64 *out_offsets)
+{
+    const guint8 payload[] = { 0x67, 0x75, 0x69, 0x64, 0x2d, 0x31 };
+    g_autoptr (GError) error = NULL;
+    g_autoptr (WyreboxJournalWriter) writer = NULL;
+    g_autoptr (GBytes) payload_bytes =
+        g_bytes_new_static (payload, sizeof (payload));
+
+    writer = wyrebox_journal_writer_new (root, &error);
+    g_assert_no_error (error);
+    for (gsize index = 0; index < n_types; index++) {
+        guint64 sequence = 0;
+
+        g_assert_true (wyrebox_journal_writer_append (writer, types[index],
+            payload_bytes, &out_offsets[index], &sequence, &error));
+        g_assert_no_error (error);
+        g_assert_cmpuint (sequence, ==, index + 1);
+    }
+}
+
+static void
+assert_recovers_cut (const WyreboxJournalEventType *types, gsize n_types,
+    gsize torn_index, guint64 cut_after_record_start)
+{
+    g_autofree char *root =
+        g_dir_make_tmp ("wyrebox-journal-writer-XXXXXX", NULL);
+    g_autofree char *segment_path = NULL;
+    g_autoptr (GError) error = NULL;
+    guint64 offsets[4] = { 0 };
+    guint64 recovered_safe_end_offset = 0;
+    guint64 recovered_last_safe_sequence = 0;
+
+    g_assert_nonnull (root);
+    g_assert_cmpuint (n_types, <=, G_N_ELEMENTS (offsets));
+    g_assert_cmpuint (torn_index, <, n_types);
+    g_assert_cmpuint (torn_index, >, 0);
+    segment_path = segment_path_for_root (root);
+
+    append_records_for_recovery (root, types, n_types, offsets);
+    g_assert_cmpint (truncate (segment_path,
+        (off_t)(offsets[torn_index] + cut_after_record_start)), ==, 0);
+
+    g_assert_true (wyrebox_journal_writer_recover_torn_suffix (root,
+        &recovered_safe_end_offset, &recovered_last_safe_sequence, &error));
+    g_assert_no_error (error);
+    g_assert_cmpuint (recovered_safe_end_offset, ==, offsets[torn_index]);
+    g_assert_cmpuint (recovered_last_safe_sequence, ==, torn_index);
+    assert_segment_size (segment_path, offsets[torn_index]);
+    assert_reader_reaches_clean_eof (root, (guint)torn_index);
+
+    remove_tree (root);
+}
+
+static void
+test_recovers_partial_mailbox_identity_header (void)
+{
+    static const WyreboxJournalEventType types[] = {
+        WYREBOX_JOURNAL_EVENT_MESSAGE_DELIVERED,
+        WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED,
+    };
+    /*
+     * Cuts from byte 13 on include the event type length, which is unique
+     * to MailboxIdentityAssigned; shorter cuts do not depend on the type.
+     */
+    static const guint64 cuts[] = { 13, 16, 24, 32, 40, 63 };
+
+    for (gsize index = 0; index < G_N_ELEMENTS (cuts); index++)
+        assert_recovers_cut (types, G_N_ELEMENTS (types), 1, cuts[index]);
+}
+
+static void
+test_recovers_partial_mailbox_identity_record (void)
+{
+    static const WyreboxJournalEventType types[] = {
+        WYREBOX_JOURNAL_EVENT_MESSAGE_DELIVERED,
+        WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED,
+    };
+    const guint64 event_type_len = strlen ("MailboxIdentityAssigned");
+
+    /* Mid event type name. */
+    assert_recovers_cut (types, G_N_ELEMENTS (types), 1, 64 + 10);
+    /* Complete event type name, mid payload. */
+    assert_recovers_cut (types, G_N_ELEMENTS (types), 1,
+        64 + event_type_len + 2);
+}
+
+static void
+test_recovers_torn_tail_after_mailbox_identity_record (void)
+{
+    static const WyreboxJournalEventType types[] = {
+        WYREBOX_JOURNAL_EVENT_MESSAGE_DELIVERED,
+        WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED,
+        WYREBOX_JOURNAL_EVENT_MESSAGE_DELIVERED,
+    };
+
+    assert_recovers_cut (types, G_N_ELEMENTS (types), 2, 24);
 }
 
 static void
@@ -1672,6 +1776,13 @@ main (int argc, char **argv)
         test_fd_scoped_scan_uses_open_segment_after_path_replaced);
     g_test_add_func ("/journal-writer/durable-end-tracks-committed-records",
         test_durable_end_tracks_committed_records);
+    g_test_add_func ("/journal-writer/recovers-partial-mailbox-identity-header",
+        test_recovers_partial_mailbox_identity_header);
+    g_test_add_func ("/journal-writer/recovers-partial-mailbox-identity-record",
+        test_recovers_partial_mailbox_identity_record);
+    g_test_add_func
+        ("/journal-writer/recovers-torn-tail-after-mailbox-identity-record",
+        test_recovers_torn_tail_after_mailbox_identity_record);
 
     return g_test_run ();
 }
