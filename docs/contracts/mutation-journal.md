@@ -101,6 +101,8 @@ The required canonical event names are:
 - `MembershipsCopied`
 - `MembershipsMoved`
 - `MembershipsExpunged`
+- `MailboxIdentityAssigned` (specified by ADR 0008; implemented by issue #367
+  follow-ups)
 
 `FactsExtracted` records the facts `wyreboxd` extracted from one delivered
 message's headers. It carries the account, the message, and the extracted
@@ -117,6 +119,14 @@ type selects whether source memberships are tombstoned. `MembershipsExpunged`
 lists ordinary-mailbox UIDs to tombstone. Operation behavior for these events
 is defined in `docs/contracts/core-daemon-api.md` and
 `docs/contracts/mailbox-storage-model.md`.
+
+`MailboxIdentityAssigned` records the GUID `wyreboxd` minted for one ordinary
+mailbox or derived view. It carries the account, the namespace kind
+(`mailbox` or `derived_view`), the `mailbox_id` or `view_id`, and the
+lowercase UUIDv7 `mailbox_guid`; it carries no mailbox name. Replay applies
+the first record for a key and ignores later ones; a GUID already bound to
+another key is corruption. Specified by ADR 0008; implemented by issue #367
+follow-ups.
 
 Additional event names require an update to this contract or a follow-up
 contract before implementation.
@@ -152,6 +162,13 @@ durable, and caller-observed success requires both. `MembershipsCopied`,
 `MembershipsMoved`, and `MembershipsExpunged` are canonical only after their
 journal records are durably appended; they do not write object-store bytes.
 
+`MailboxIdentityAssigned` is a separate durable append that precedes the first
+delivery, APPEND, or derived-view membership record relying on a mailbox first
+used after the upgrade; identities adopted at startup follow the earlier records
+of pre-upgrade mailboxes. A failed identity append makes the dependent request a
+temporary failure, and no dependent success is acknowledged before the identity
+record is durable. Specified by ADR 0008; implemented by issue #367 follow-ups.
+
 ## Replay Behavior
 
 Replay processes valid records in journal order from the beginning of the
@@ -172,6 +189,17 @@ Delivery catch-up holds an account whose INBOX cannot be materialized and keeps
 materializing other accounts. Replay then resumes from the checkpoint before
 the earliest held record and re-applies later deliveries idempotently
 (`docs/adr/0003-delivery-materialization-isolation.md`).
+
+`MailboxIdentityAssigned` records are applied in journal order before the
+held-account check, so a held account still receives its identities, and
+re-applying them is idempotent (`docs/adr/0008-daemon-minted-mailbox-guid.md`).
+Specified by ADR 0008; implemented by issue #367 follow-ups.
+
+A daemon that meets an event type it does not know stops the safe scan with
+`unknown-event-type` and refuses to start. It must not truncate that record:
+the journal was written by a newer `wyreboxd`, and downgrading after a newer
+event type was appended is not supported. Such a daemon logs a journal
+segment that does not have a recoverable torn suffix.
 
 ## Object Store Consistency Boundary
 

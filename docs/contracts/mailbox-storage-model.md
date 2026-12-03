@@ -47,6 +47,12 @@ UIDNEXT is the next UID value that WyreBox will expose for that mailbox.
 WyreBox owns UIDVALIDITY and is responsible for preserving or changing it under
 later documented rules.
 
+Each ordinary mailbox has a mailbox GUID: a UUIDv7 minted once by `wyreboxd`,
+journaled, and exposed to Dovecot as the mailbox GUID. It does not depend on
+the hierarchy name, differs between accounts, survives restart, catalog
+rebuild, and rename, and is never reused for another mailbox or a recreated
+mailbox. Specified by ADR 0008; implemented by issue #367 follow-ups.
+
 ## Virtual Mailbox Identity
 
 Virtual mailboxes are first-class WyreBox mailbox views, not Dovecot-only
@@ -54,6 +60,11 @@ virtual folders and not search result aliases. Each virtual mailbox has
 independent mailbox identity, UID namespace, UIDNEXT, and UIDVALIDITY. A
 virtual UID is scoped to the virtual mailbox that owns it and does not borrow
 the UID namespace of an ordinary mailbox.
+
+Each virtual mailbox has its own mailbox GUID under the same rules as an
+ordinary mailbox; it is minted when the view first appears and is preserved when
+the catalog is rebuilt. Specified by ADR 0008; implemented by issue #367
+follow-ups.
 
 Virtual mailbox membership is derived from WyreBox or Wirelog state and exposed
 through the same storage model as ordinary mailbox membership. Dovecot's
@@ -186,6 +197,11 @@ represented.
 Virtual refresh mechanics: define how Wirelog-derived membership changes are
 materialized, how virtual UIDs remain stable, and how Dovecot observes refresh
 events.
+
+Mailbox recreation: before mailbox CREATE, RENAME, or DELETE exists, decide
+the UIDVALIDITY policy for a recreated mailbox, how a recreated mailbox gets a
+fresh identity and GUID, which mailbox keeps the GUID on RENAME INBOX, and how
+a removed and re-added virtual view is treated.
 
 Later schema tables: define the concrete schema tables and indexes after this
 contract is accepted, without changing the ownership boundaries above.

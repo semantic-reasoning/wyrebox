@@ -102,6 +102,13 @@ already owns the path, startup must fail rather than stealing the socket.
 Restart restores the in-memory hot state and DuckDB materialized state from
 canonical state before clients observe normal service.
 
+Before the socket opens, `wyreboxd` also adopts mailbox GUIDs: it appends a
+`MailboxIdentityAssigned` record for every mailbox and derived view that has
+none, logs the adoption, and runs a catch-up pass that applies them. If that
+pass fails, startup fails. Later restarts adopt nothing
+(`docs/adr/0008-daemon-minted-mailbox-guid.md`). Specified by ADR 0008;
+implemented by issue #367 follow-ups.
+
 Delivery materialization for an account held under
 `docs/adr/0003-delivery-materialization-isolation.md` may remain incomplete
 after startup; `wyreboxd` serves other accounts and retries the held account.
@@ -221,6 +228,14 @@ Startup exit codes:
   storage is invalid`, and fix the cause before starting again. For
   `checkpoint precondition not satisfied` or an invalid catalog file, restore
   the catalog from backup or rebuild it as described under Recovery.
+  After a downgrade, `delivery storage is invalid: journal segment <path>
+  does not have a recoverable torn suffix` or a catalog schema version newer
+  than the supported version can mean an older `wyreboxd` is reading state
+  written by a newer one, for example a journal holding
+  `MailboxIdentityAssigned` (stop reason `unknown-event-type`). The journal is
+  not corrupt: do not truncate it. Start the newer release again; downgrade
+  after that point is not supported (ADR 0008). Specified by ADR 0008;
+  implemented by issue #367 follow-ups.
 - `EX_TEMPFAIL` (75) means a failure that may clear by itself, such as another
   process holding the catalog open, an I/O error, a raw object that exists
   but cannot be read (`failed to read raw object`), or an object store that
@@ -441,6 +456,15 @@ Upgrading existing storage from a release without storage markers: stop
 exits with 75 and logs `storage is not initialized`. The command adopts the
 existing journal and objects when both hold data, and refuses when only one
 does.
+
+Upgrading to a release with daemon-minted mailbox GUIDs
+(`docs/adr/0008-daemon-minted-mailbox-guid.md`): upgrade and restart `wyreboxd`
+before the Dovecot plugin. The first start adopts a GUID for every existing
+mailbox and derived view automatically, and the GUID Dovecot reports changes
+once from the name hash to the minted value. Downgrading `wyreboxd` after that
+start is not supported: the older daemon exits with 65 on the migrated catalog
+or the new journal record, and the journal must not be "repaired" by truncating
+it. Specified by ADR 0008; implemented by issue #367 follow-ups.
 
 `--initialize-storage` exits with 0 when storage is initialized or already
 was, 75 when a root looks unmounted (only one side holds data, or only the
