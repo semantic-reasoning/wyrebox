@@ -46,7 +46,11 @@ static const char *event_type_names[] = {
     "MembershipsCopied",
     "MembershipsMoved",
     "MessageAppended",
+    "MailboxIdentityAssigned",
 };
+
+G_STATIC_ASSERT (G_N_ELEMENTS (event_type_names) ==
+    WYREBOX_JOURNAL_EVENT_LAST + 1);
 
 typedef struct
 {
@@ -88,7 +92,7 @@ static gboolean
 validate_event_type (WyreboxJournalEventType event_type)
 {
     return event_type >= WYREBOX_JOURNAL_EVENT_MESSAGE_DELIVERED &&
-           event_type <= WYREBOX_JOURNAL_EVENT_MESSAGE_APPENDED;
+           event_type <= WYREBOX_JOURNAL_EVENT_LAST;
 }
 
 const char *

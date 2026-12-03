@@ -199,6 +199,7 @@ test_mail_event_skips_unstreamed_types (void)
         WYREBOX_JOURNAL_EVENT_FACT_INSERTED,
         WYREBOX_JOURNAL_EVENT_FACT_RETRACTED,
         WYREBOX_JOURNAL_EVENT_DAEMON_AUDIT_RECORDED,
+        WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED,
     };
     g_autoptr (GBytes) payload = g_bytes_new_static ("account-1", 9);
 

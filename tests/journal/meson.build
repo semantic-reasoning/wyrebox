@@ -53,6 +53,12 @@ message_appended_payload_test = executable(
   dependencies: [wyrebox_dep],
 )
 
+mailbox_identity_assigned_payload_test = executable(
+  'test-mailbox-identity-assigned-payload',
+  'test-mailbox-identity-assigned-payload.c',
+  dependencies: [wyrebox_dep],
+)
+
 daemon_audit_payload_test = executable(
   'test-daemon-audit-payload',
   'test-daemon-audit-payload.c',
@@ -87,6 +93,8 @@ test('flag changed payload', flag_changed_payload_test)
 test('memberships expunged payload', memberships_expunged_payload_test)
 test('memberships copied payload', memberships_copied_payload_test)
 test('message appended payload', message_appended_payload_test)
+test('mailbox identity assigned payload',
+  mailbox_identity_assigned_payload_test)
 test('daemon audit payload', daemon_audit_payload_test)
 test('journal event', journal_event_test)
 test('message delivered journal', message_delivered_journal_test)

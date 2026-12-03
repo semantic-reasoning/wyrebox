@@ -3,6 +3,7 @@
 #include <gio/gio.h>
 
 #include "wyrebox-journal-reader.h"
+#include "wyrebox-mailbox-identity-assigned-payload.h"
 #include "wyrebox-journal-writer.h"
 
 #define SEGMENT_NAME "00000000000000000000.wbj"
@@ -465,6 +466,69 @@ test_reads_one_record (void)
     payload_data = g_bytes_get_data (record.payload, &payload_size);
     g_assert_cmpuint (payload_size, ==, sizeof (payload));
     g_assert_cmpmem (payload_data, payload_size, payload, sizeof (payload));
+
+    g_assert_false (wyrebox_journal_reader_read_next (reader,
+        &record, &eof, &error));
+    g_assert_no_error (error);
+    g_assert_true (eof);
+
+    remove_tree (root);
+}
+
+static void
+test_reads_mailbox_identity_assigned_record (void)
+{
+    g_autofree char *root =
+        g_dir_make_tmp ("wyrebox-journal-reader-XXXXXX", NULL);
+    g_autoptr (GError) error = NULL;
+    g_autoptr (WyreboxJournalWriter) writer = NULL;
+    g_autoptr (WyreboxJournalReader) reader = NULL;
+    g_autoptr (GBytes) payload_bytes = NULL;
+    g_auto (WyreboxJournalRecord) record = { 0 };
+    g_auto (WyreboxMailboxIdentityAssignedPayload) decoded = { 0 };
+    WyreboxMailboxIdentityAssignedPayload payload = {
+        .account_id = (char *)"account-1",
+        .namespace_kind = WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX,
+        .namespace_id = (char *)"inbox:account-1",
+        .mailbox_guid = (char *)"01890a5d-ac96-774b-bcce-b302099a8057",
+    };
+    gboolean eof = FALSE;
+    guint64 out_offset = 0;
+    guint64 out_sequence = 0;
+
+    g_assert_nonnull (root);
+    payload_bytes = wyrebox_mailbox_identity_assigned_payload_encode (&payload,
+            &error);
+    g_assert_no_error (error);
+    g_assert_nonnull (payload_bytes);
+
+    writer = wyrebox_journal_writer_new (root, &error);
+    g_assert_no_error (error);
+    g_assert_true (wyrebox_journal_writer_append (writer,
+        WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED,
+        payload_bytes, &out_offset, &out_sequence, &error));
+    g_assert_no_error (error);
+
+    reader = wyrebox_journal_reader_new (root, &error);
+    g_assert_no_error (error);
+    g_assert_true (wyrebox_journal_reader_read_next (reader,
+        &record, &eof, &error));
+    g_assert_no_error (error);
+    g_assert_false (eof);
+    g_assert_cmpuint (record.offset, ==, out_offset);
+    g_assert_cmpuint (record.sequence, ==, out_sequence);
+    g_assert_cmpint (record.event_type,
+        ==, WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED);
+
+    g_assert_true (wyrebox_mailbox_identity_assigned_payload_decode
+            (record.payload, &decoded, &error));
+    g_assert_no_error (error);
+    g_assert_cmpstr (decoded.account_id, ==, "account-1");
+    g_assert_cmpint (decoded.namespace_kind, ==,
+        WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX);
+    g_assert_cmpstr (decoded.namespace_id, ==, "inbox:account-1");
+    g_assert_cmpstr (decoded.mailbox_guid, ==,
+        "01890a5d-ac96-774b-bcce-b302099a8057");
 
     g_assert_false (wyrebox_journal_reader_read_next (reader,
         &record, &eof, &error));
@@ -1367,6 +1431,8 @@ main (int argc, char **argv)
     g_test_add_func
         ("/journal-reader/seek-after-checkpoint/rejects-corrupt-event-length",
         test_seek_after_checkpoint_rejects_corrupt_event_length);
+    g_test_add_func ("/journal-reader/reads-mailbox-identity-assigned-record",
+        test_reads_mailbox_identity_assigned_record);
     g_test_add_func ("/journal-reader/limited/stops-at-limit",
         test_limited_reader_stops_at_limit);
     g_test_add_func ("/journal-reader/limited/caps-limit-at-segment-size",
