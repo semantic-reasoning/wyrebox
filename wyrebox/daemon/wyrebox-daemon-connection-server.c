@@ -4,9 +4,13 @@
 
 #include <gio/gio.h>
 
+/*
+ * Shared with session worker threads: the main thread takes references on
+ * accept while workers drop theirs, so the refcount must be atomic.
+ */
 typedef struct
 {
-    grefcount ref_count;
+    gatomicrefcount ref_count;
     GMutex connection_mutex;
     GPtrArray *connections;
     WyreboxDaemonRequestAdapter *request_adapter;
@@ -15,11 +19,12 @@ typedef struct
 /*
  * Counts sessions running on worker threads. It is refcounted separately from
  * the shared state so a worker can report its exit after dropping every
- * reference into the request adapter.
+ * reference into the request adapter. Its last reference may drop on a worker
+ * or on the main thread, so the refcount must be atomic as well.
  */
 typedef struct
 {
-    grefcount ref_count;
+    gatomicrefcount ref_count;
     GMutex mutex;
     GCond idle_cond;
     guint in_flight;
@@ -56,7 +61,7 @@ static WyreboxDaemonConnectionServerSharedState
 * wyrebox_daemon_connection_server_shared_state_ref
     (WyreboxDaemonConnectionServerSharedState *state)
 {
-    g_ref_count_inc (&state->ref_count);
+    g_atomic_ref_count_inc (&state->ref_count);
     return state;
 }
 
@@ -64,7 +69,7 @@ static void
 wyrebox_daemon_connection_server_shared_state_unref
     (WyreboxDaemonConnectionServerSharedState *state)
 {
-    if (!g_ref_count_dec (&state->ref_count))
+    if (!g_atomic_ref_count_dec (&state->ref_count))
         return;
 
     g_clear_pointer (&state->connections, g_ptr_array_unref);
@@ -82,7 +87,7 @@ static WyreboxDaemonConnectionServerSharedState
     WyreboxDaemonConnectionServerSharedState *state = g_new0
             (WyreboxDaemonConnectionServerSharedState, 1);
 
-    g_ref_count_init (&state->ref_count);
+    g_atomic_ref_count_init (&state->ref_count);
     g_mutex_init (&state->connection_mutex);
     state->connections = g_ptr_array_new_with_free_func (g_object_unref);
     state->request_adapter = g_object_ref (request_adapter);
@@ -150,7 +155,7 @@ wyrebox_daemon_connection_server_session_tracker_new (void)
     WyreboxDaemonConnectionServerSessionTracker *tracker = g_new0
             (WyreboxDaemonConnectionServerSessionTracker, 1);
 
-    g_ref_count_init (&tracker->ref_count);
+    g_atomic_ref_count_init (&tracker->ref_count);
     g_mutex_init (&tracker->mutex);
     g_cond_init (&tracker->idle_cond);
 
@@ -161,7 +166,7 @@ static WyreboxDaemonConnectionServerSessionTracker
 * wyrebox_daemon_connection_server_session_tracker_ref
     (WyreboxDaemonConnectionServerSessionTracker *tracker)
 {
-    g_ref_count_inc (&tracker->ref_count);
+    g_atomic_ref_count_inc (&tracker->ref_count);
     return tracker;
 }
 
@@ -169,7 +174,7 @@ static void
 wyrebox_daemon_connection_server_session_tracker_unref
     (WyreboxDaemonConnectionServerSessionTracker *tracker)
 {
-    if (!g_ref_count_dec (&tracker->ref_count))
+    if (!g_atomic_ref_count_dec (&tracker->ref_count))
         return;
 
     g_cond_clear (&tracker->idle_cond);

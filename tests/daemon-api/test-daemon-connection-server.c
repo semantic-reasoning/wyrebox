@@ -882,6 +882,77 @@ test_connection_server_adapter_lifetime_protected (void)
     remove_tree (root);
 }
 
+#define CONCURRENT_CHURN_ROUNDS 200
+/* Below the listener backlog: clients connect before any accept runs. */
+#define CONCURRENT_CHURN_CLIENTS 8
+
+/*
+ * Accepting a connection takes references on the main thread while session
+ * workers drop theirs concurrently. Lost updates on a non-atomic refcount
+ * leave the request adapter alive after the server is gone, or free it
+ * early.
+ */
+static void
+test_connection_server_concurrent_sessions_release_adapter (void)
+{
+    const guint8 request[] = "request";
+    const guint8 response[] = "adapter-response";
+    g_autofree char *root = NULL;
+    g_autofree char *socket_path = NULL;
+    g_autoptr (GError) error = NULL;
+    WyreboxDaemonConnectionServer *server = NULL;
+    WyreboxDaemonRequestAdapter *adapter = NULL;
+    guint abandoned = G_MAXUINT;
+    FakeAdapterState state = {
+        .expected_request = request,
+        .expected_request_size = sizeof (request),
+        .request_id = "churn",
+        .encoded_response = response,
+        .encoded_response_size = sizeof (response),
+    };
+    FinalizeRecord record = { 0 };
+
+    socket_path = make_socket_path (&root);
+    g_mutex_init (&record.mutex);
+
+    adapter = create_fake_adapter (&state);
+    g_object_weak_ref (G_OBJECT (adapter), record_finalize, &record);
+    server = wyrebox_daemon_connection_server_new (socket_path, adapter);
+    g_object_unref (adapter);
+
+    g_assert_true (wyrebox_daemon_connection_server_start (server, &error));
+    g_assert_no_error (error);
+
+    for (guint round = 0; round < CONCURRENT_CHURN_ROUNDS; round++) {
+        GSocketConnection *clients[CONCURRENT_CHURN_CLIENTS] = { NULL };
+
+        for (guint i = 0; i < CONCURRENT_CHURN_CLIENTS; i++)
+            clients[i] = connect_with_socket_client (socket_path);
+        /* EOF lets each session worker finish while later accepts run. */
+        for (guint i = 0; i < CONCURRENT_CHURN_CLIENTS; i++) {
+            g_assert_true (g_io_stream_close (G_IO_STREAM (clients[i]), NULL,
+                &error));
+            g_assert_no_error (error);
+            g_clear_object (&clients[i]);
+        }
+        while (g_main_context_pending (NULL))
+            g_main_context_iteration (NULL, FALSE);
+    }
+
+    g_assert_true (wyrebox_daemon_connection_server_stop (server, NULL,
+        &abandoned, &error));
+    g_assert_no_error (error);
+    g_assert_cmpuint (abandoned, ==, 0);
+    g_object_unref (server);
+
+    g_mutex_lock (&record.mutex);
+    g_assert_true (record.finalized);
+    g_mutex_unlock (&record.mutex);
+    g_mutex_clear (&record.mutex);
+
+    remove_tree (root);
+}
+
 static void
 test_connection_server_idle_first_client_does_not_block_subsequent_client
     (void)
@@ -1241,6 +1312,9 @@ main (int argc, char **argv)
         test_connection_server_malformed_payload_does_not_block_subsequent_clients);
     g_test_add_func ("/daemon-api/connection-server/adapter-lifetime",
         test_connection_server_adapter_lifetime_protected);
+    g_test_add_func
+        ("/daemon-api/connection-server/concurrent-sessions-release-adapter",
+        test_connection_server_concurrent_sessions_release_adapter);
     g_test_add_func
         ("/daemon-api/connection-server/idle-client-does-not-block-subsequent",
         test_connection_server_idle_first_client_does_not_block_subsequent_client);
