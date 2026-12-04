@@ -495,7 +495,7 @@ struct _TestSchemaMetadataStoreSpy
     gboolean save_called;
     gboolean observed_checkpoint_precondition_satisfied;
     guint migration_operation_call_count;
-    WyreboxSchemaMetadataStoreMigrationOperation observed_operations[12];
+    WyreboxSchemaMetadataStoreMigrationOperation observed_operations[13];
     gboolean fail_next_migration_operation;
     WyreboxSchemaMetadataStoreMigrationOperation observed_operation;
     guint64 observed_operation_source_version;
@@ -614,7 +614,9 @@ test_schema_metadata_store_spy_apply_migration_operation
            || operation ==
            WYREBOX_SCHEMA_METADATA_STORE_MIGRATION_OPERATION_ADD_DERIVED_VIEW_REFRESH_STATE
            || operation ==
-           WYREBOX_SCHEMA_METADATA_STORE_MIGRATION_OPERATION_ADD_MAILBOX_MEMBERSHIP_JOURNAL_ITEM_AND_TOMBSTONES;
+           WYREBOX_SCHEMA_METADATA_STORE_MIGRATION_OPERATION_ADD_MAILBOX_MEMBERSHIP_JOURNAL_ITEM_AND_TOMBSTONES
+           || operation ==
+           WYREBOX_SCHEMA_METADATA_STORE_MIGRATION_OPERATION_ADD_MAILBOX_IDENTITIES;
 }
 
 static void
@@ -846,10 +848,10 @@ test_schema_migration_run_store_to_current_transient_precondition_not_saved
     g_assert_no_error (error);
     g_assert_true (spy->save_called);
     g_assert_cmpuint (spy->save_call_count, ==, 1);
-    g_assert_cmpuint (spy->migration_operation_call_count, ==, 12);
+    g_assert_cmpuint (spy->migration_operation_call_count, ==, 13);
     g_assert_cmpint (spy->observed_operation, ==,
-        WYREBOX_SCHEMA_METADATA_STORE_MIGRATION_OPERATION_ADD_MAILBOX_MEMBERSHIP_JOURNAL_ITEM_AND_TOMBSTONES);
-    g_assert_cmpuint (spy->observed_operation_source_version, ==, 11);
+        WYREBOX_SCHEMA_METADATA_STORE_MIGRATION_OPERATION_ADD_MAILBOX_IDENTITIES);
+    g_assert_cmpuint (spy->observed_operation_source_version, ==, 12);
     g_assert_cmpuint (spy->observed_operation_target_version, ==,
         wyrebox_schema_migration_get_current_schema_version ());
     g_assert_false (spy->observed_checkpoint_precondition_satisfied);
@@ -880,7 +882,7 @@ test_schema_migration_run_store_missing_metadata_applies_full_path (void)
     g_assert_true (wyrebox_schema_migration_run_store_to_current (migration,
         (WyreboxSchemaMetadataStore *)spy, FALSE, &error));
     g_assert_no_error (error);
-    g_assert_cmpuint (spy->migration_operation_call_count, ==, 12);
+    g_assert_cmpuint (spy->migration_operation_call_count, ==, 13);
     g_assert_cmpint (spy->observed_operations[0], ==,
         WYREBOX_SCHEMA_METADATA_STORE_MIGRATION_OPERATION_LEGACY_BOOTSTRAP);
     g_assert_cmpint (spy->observed_operations[1], ==,
@@ -905,6 +907,8 @@ test_schema_migration_run_store_missing_metadata_applies_full_path (void)
         WYREBOX_SCHEMA_METADATA_STORE_MIGRATION_OPERATION_ADD_DERIVED_VIEW_REFRESH_STATE);
     g_assert_cmpint (spy->observed_operations[11], ==,
         WYREBOX_SCHEMA_METADATA_STORE_MIGRATION_OPERATION_ADD_MAILBOX_MEMBERSHIP_JOURNAL_ITEM_AND_TOMBSTONES);
+    g_assert_cmpint (spy->observed_operations[12], ==,
+        WYREBOX_SCHEMA_METADATA_STORE_MIGRATION_OPERATION_ADD_MAILBOX_IDENTITIES);
     g_assert_cmpuint (spy->save_call_count, ==, 1);
 
     g_object_unref (spy);
@@ -3070,7 +3074,7 @@ test_missing_schema_metadata_runs_legacy_bootstrap_to_first_version (void)
 
     g_assert_false (metadata.schema_version_present);
     g_assert_cmpuint (first_version, ==, 1);
-    g_assert_cmpuint (current_version, ==, 12);
+    g_assert_cmpuint (current_version, ==, 13);
     g_assert_true (wyrebox_schema_migration_evaluate_to_version (migration,
         &metadata, first_version, &error));
     g_assert_no_error (error);
@@ -3168,11 +3172,52 @@ test_membership_journal_item_step_preserves_checkpoint (void)
     g_assert_true (wyrebox_schema_migration_evaluate_to_current (migration,
         &metadata, &error));
     g_assert_no_error (error);
-    g_assert_cmpuint (metadata.schema_version, ==, 12);
+    g_assert_cmpuint (metadata.schema_version, ==,
+        wyrebox_schema_migration_get_current_schema_version ());
     g_assert_true (metadata.materialization_checkpoint_present);
     g_assert_cmpuint (metadata.materialization_checkpoint_journal_offset, ==,
         4096);
     g_assert_cmpuint (metadata.materialization_checkpoint_sequence, ==, 2048);
+}
+
+static void
+test_mailbox_identities_step_preserves_checkpoint (void)
+{
+    g_autoptr (WyreboxSchemaMigration) migration = NULL;
+    g_auto (WyreboxSchemaMigrationMetadataState) metadata = { 0 };
+    g_autoptr (GError) error = NULL;
+
+    migration = wyrebox_schema_migration_new ();
+    metadata.schema_version_present = TRUE;
+    metadata.schema_version = 12;
+    test_schema_migration_set_materialization_checkpoint_fields (&metadata);
+
+    g_assert_true (wyrebox_schema_migration_evaluate_to_current (migration,
+        &metadata, &error));
+    g_assert_no_error (error);
+    g_assert_cmpuint (metadata.schema_version, ==, 13);
+    g_assert_true (metadata.materialization_checkpoint_present);
+    g_assert_cmpuint (metadata.materialization_checkpoint_journal_offset, ==,
+        4096);
+    g_assert_cmpuint (metadata.materialization_checkpoint_sequence, ==, 2048);
+}
+
+static void
+test_mailbox_identities_step_does_not_require_checkpoint (void)
+{
+    g_autoptr (WyreboxSchemaMigration) migration = NULL;
+    g_auto (WyreboxSchemaMigrationMetadataState) metadata = { 0 };
+    g_autoptr (GError) error = NULL;
+
+    migration = wyrebox_schema_migration_new ();
+    metadata.schema_version_present = TRUE;
+    metadata.schema_version = 12;
+
+    g_assert_true (wyrebox_schema_migration_evaluate_to_current (migration,
+        &metadata, &error));
+    g_assert_no_error (error);
+    g_assert_cmpuint (metadata.schema_version, ==, 13);
+    g_assert_false (metadata.materialization_checkpoint_present);
 }
 
 static void
@@ -3276,8 +3321,8 @@ test_explicit_forward_path_succeeds_with_checkpoint_precondition (void)
     g_assert_true (wyrebox_schema_migration_evaluate_to_current (migration,
         &metadata, &error));
     g_assert_no_error (error);
-    g_assert_cmpuint (fixture_data.operation_call_count, ==, 12);
-    g_assert_cmpuint (fixture_data.validation_call_count, ==, 12);
+    g_assert_cmpuint (fixture_data.operation_call_count, ==, 13);
+    g_assert_cmpuint (fixture_data.validation_call_count, ==, 13);
     g_assert_cmpuint (metadata.schema_version, ==, current_version);
     g_assert_false (metadata.materialization_checkpoint_present);
     g_assert_cmpuint (metadata.materialization_checkpoint_journal_offset, ==,
@@ -3367,7 +3412,7 @@ test_schema_version_constants_are_testable (void)
         wyrebox_schema_migration_get_first_supported_schema_version
             (), ==, 1);
     g_assert_cmpuint (wyrebox_schema_migration_get_current_schema_version (),
-        ==, 12);
+        ==, 13);
 }
 
 int
@@ -3431,6 +3476,12 @@ main (int argc, char **argv)
     g_test_add_func (
         "/migration/schema/membership-journal-item-step-preserves-checkpoint",
         test_membership_journal_item_step_preserves_checkpoint);
+    g_test_add_func (
+        "/migration/schema/mailbox-identities-step-preserves-checkpoint",
+        test_mailbox_identities_step_preserves_checkpoint);
+    g_test_add_func (
+        "/migration/schema/mailbox-identities-step-does-not-require-checkpoint",
+        test_mailbox_identities_step_does_not_require_checkpoint);
     g_test_add_func
         ("/migration/schema/duckdb-run-store-current-preserves-checkpoint",
         test_schema_migration_duckdb_run_store_current_preserves_checkpoint);

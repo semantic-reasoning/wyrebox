@@ -1514,6 +1514,23 @@ test_memory_store_accepts_add_mailbox_membership_journal_item_and_tombstones_mig
 }
 
 static void
+test_memory_store_accepts_add_mailbox_identities_migration_operation (void)
+{
+    g_autoptr (WyreboxSchemaMetadataStore) store = NULL;
+    g_autoptr (GError) error = NULL;
+    guint64 target_version = 0;
+
+    store = wyrebox_schema_metadata_store_new_memory ();
+    target_version = wyrebox_schema_migration_get_current_schema_version ();
+
+    g_assert_true (wyrebox_schema_metadata_store_apply_migration_operation (
+            store,
+            WYREBOX_SCHEMA_METADATA_STORE_MIGRATION_OPERATION_ADD_MAILBOX_IDENTITIES,
+            target_version - 1, target_version, &error));
+    g_assert_no_error (error);
+}
+
+static void
 test_memory_store_rejects_unknown_migration_operation (void)
 {
     g_autoptr (WyreboxSchemaMetadataStore) store = NULL;
@@ -2114,6 +2131,85 @@ test_duckdb_store_add_mailbox_membership_journal_item_and_tombstones_migration_o
 }
 
 static void
+test_duckdb_store_add_mailbox_identities_migration_operation (void)
+{
+    g_autofree char *root = NULL;
+    g_autofree char *path = make_duckdb_path (&root);
+    g_autoptr (WyreboxSchemaMetadataStore) store = NULL;
+    g_autoptr (GError) error = NULL;
+    duckdb_database database = NULL;
+    duckdb_connection connection = NULL;
+    guint64 target_version =
+        wyrebox_schema_migration_get_current_schema_version ();
+    static const TestDuckdbBootstrapColumn mailbox_identities_columns[] = {
+        {"account_id", "VARCHAR", TRUE},
+        {"namespace_kind", "VARCHAR", TRUE},
+        {"namespace_id", "VARCHAR", TRUE},
+        {"mailbox_guid", "VARCHAR", TRUE},
+        {"journal_offset", "UBIGINT", TRUE},
+        {"journal_sequence", "UBIGINT", TRUE},
+    };
+
+    store = wyrebox_schema_metadata_store_new_duckdb (path, &error);
+    g_assert_no_error (error);
+    g_assert_true (wyrebox_schema_metadata_store_apply_migration_operation (
+            store,
+            WYREBOX_SCHEMA_METADATA_STORE_MIGRATION_OPERATION_LEGACY_BOOTSTRAP,
+            0,
+            wyrebox_schema_migration_get_first_supported_schema_version (),
+            &error));
+    g_assert_no_error (error);
+    for (guint i = 0; i < 2; i++) {
+        g_assert_true (wyrebox_schema_metadata_store_apply_migration_operation
+                (store,
+            WYREBOX_SCHEMA_METADATA_STORE_MIGRATION_OPERATION_ADD_MAILBOX_IDENTITIES,
+            target_version - 1, target_version, &error));
+        g_assert_no_error (error);
+    }
+    g_clear_object (&store);
+
+    g_assert_cmpint (duckdb_open (path, &database), ==, DuckDBSuccess);
+    g_assert_cmpint (duckdb_connect (database, &connection), ==, DuckDBSuccess);
+    assert_bootstrap_table_schema (connection, "mailbox_identities",
+        mailbox_identities_columns,
+        G_N_ELEMENTS (mailbox_identities_columns));
+    assert_bootstrap_query_succeeds (connection,
+        "INSERT INTO mailbox_identities VALUES ("
+        "'account-1', 'mailbox', 'inbox:account-1', "
+        "'01890a5d-ac96-774b-bcce-b302099a8057', 0, 1);");
+    assert_bootstrap_query_succeeds (connection,
+        "INSERT INTO mailbox_identities VALUES ("
+        "'account-1', 'derived_view', 'inbox:account-1', "
+        "'01890a5d-ac96-774b-bcce-b302099a8058', 64, 2);");
+    /* Same key. */
+    assert_bootstrap_query_fails (connection,
+        "INSERT INTO mailbox_identities VALUES ("
+        "'account-1', 'mailbox', 'inbox:account-1', "
+        "'01890a5d-ac96-774b-bcce-b302099a8059', 128, 3);");
+    /* GUID already bound to another key. */
+    assert_bootstrap_query_fails (connection,
+        "INSERT INTO mailbox_identities VALUES ("
+        "'account-2', 'mailbox', 'inbox:account-2', "
+        "'01890a5d-ac96-774b-bcce-b302099a8057', 128, 3);");
+    assert_bootstrap_query_fails (connection,
+        "INSERT INTO mailbox_identities VALUES ("
+        "'account-2', 'folder', 'inbox:account-2', "
+        "'01890a5d-ac96-774b-bcce-b302099a805a', 128, 3);");
+    assert_bootstrap_query_fails (connection,
+        "INSERT INTO mailbox_identities VALUES ("
+        "'account-2', 'mailbox', 'inbox:account-2', 'short', 128, 3);");
+    assert_bootstrap_query_fails (connection,
+        "INSERT INTO mailbox_identities VALUES ("
+        "'account-2', 'mailbox', 'inbox:account-2', "
+        "'01890a5d-ac96-774b-bcce-b302099a805b', 128, 0);");
+    g_assert_cmpint (query_int64 (connection,
+        "SELECT count(*) FROM mailbox_identities;"), ==, 2);
+    (void)duckdb_disconnect (&connection);
+    (void)duckdb_close (&database);
+    remove_directory_tree (root);
+}
+
+static void
 test_duckdb_store_legacy_bootstrap_creates_catalog_tables (void)
 {
     g_autofree char *root = NULL;
@@ -2437,6 +2533,9 @@ main (int argc, char **argv)
         "memory-store-accepts-add-mailbox-membership-journal-item-and-tombstones-operation",
         test_memory_store_accepts_add_mailbox_membership_journal_item_and_tombstones_migration_operation);
     g_test_add_func ("/migration/schema-metadata-store/"
+        "memory-store-accepts-add-mailbox-identities-operation",
+        test_memory_store_accepts_add_mailbox_identities_migration_operation);
+    g_test_add_func ("/migration/schema-metadata-store/"
         "memory-store-rejects-unknown-operation",
         test_memory_store_rejects_unknown_migration_operation);
     g_test_add_func
@@ -2469,6 +2568,9 @@ main (int argc, char **argv)
     g_test_add_func ("/migration/schema-metadata-store/duckdb-store/"
         "add-mailbox-membership-journal-item-and-tombstones-operation",
         test_duckdb_store_add_mailbox_membership_journal_item_and_tombstones_migration_operation);
+    g_test_add_func ("/migration/schema-metadata-store/duckdb-store/"
+        "add-mailbox-identities-operation",
+        test_duckdb_store_add_mailbox_identities_migration_operation);
     g_test_add_func
         ("/migration/schema-metadata-store/duckdb-store/"
         "legacy-bootstrap-creates-catalog-tables",
