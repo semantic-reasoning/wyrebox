@@ -2058,6 +2058,107 @@ test_wyreboxd_exits_dataerr_on_mailbox_guid_clash (void)
         "mailbox identity registry");
 }
 
+/*
+ * Lists every MailboxIdentityAssigned record as
+ * "<kind>|<account>|<namespace id>|<guid>@<offset>:<sequence>", the form of
+ * all_catalog_identities().
+ */
+static char *
+journal_identity_records (const DaemonRoot *daemon_root)
+{
+    g_autoptr (WyreboxJournalReader) reader = NULL;
+    g_autoptr (GError) error = NULL;
+    g_autoptr (GString) records = g_string_new (NULL);
+
+    reader = wyrebox_journal_reader_new (daemon_root->journal_dir, &error);
+    g_assert_no_error (error);
+    for (;;) {
+        g_auto (WyreboxJournalRecord) record = { 0 };
+        g_auto (WyreboxMailboxIdentityAssignedPayload) payload = { 0 };
+        gboolean eof = FALSE;
+
+        if (!wyrebox_journal_reader_read_next (reader, &record, &eof,
+            &error)) {
+            g_assert_no_error (error);
+            g_assert_true (eof);
+            return g_string_free (g_steal_pointer (&records), FALSE);
+        }
+        if (record.event_type !=
+            WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED)
+            continue;
+        g_assert_true (wyrebox_mailbox_identity_assigned_payload_decode (
+                record.payload, &payload, &error));
+        g_assert_no_error (error);
+        if (records->len > 0)
+            g_string_append_c (records, ';');
+        g_string_append_printf (records, "%s|%s|%s|%s@%" G_GUINT64_FORMAT
+            ":%" G_GUINT64_FORMAT,
+            wyrebox_mailbox_identity_namespace_kind_to_string (
+                payload.namespace_kind), payload.account_id,
+            payload.namespace_id, payload.mailbox_guid, record.offset,
+            record.sequence);
+    }
+}
+
+static char *
+all_catalog_identities (const DaemonRoot *daemon_root)
+{
+    return query_catalog_string (daemon_root->catalog_path,
+               "SELECT COALESCE(string_agg(namespace_kind || '|' || "
+               "account_id || '|' || namespace_id || '|' || mailbox_guid || "
+               "'@' || journal_offset || ':' || journal_sequence, ';' "
+               "ORDER BY journal_sequence), '') FROM mailbox_identities;");
+}
+
+static void
+test_wyreboxd_view_identity_survives_catalog_rebuild (void)
+{
+    g_auto (DaemonRoot) daemon_root = { 0 };
+    g_autoptr (GSubprocess) subprocess = NULL;
+    g_autofree char *catalog_wal_path = NULL;
+    g_autofree char *journal_before = NULL;
+    g_autofree char *catalog_before = NULL;
+    g_autofree char *journal_after = NULL;
+    g_autofree char *catalog_after = NULL;
+    g_autofree char *views_after = NULL;
+    gsize journal_length = 0;
+    gsize rebuilt_journal_length = 0;
+
+    daemon_root_init (&daemon_root);
+    catalog_wal_path = g_strconcat (daemon_root.catalog_path, ".wal", NULL);
+    configure_projects_view (&daemon_root, PROJECTS_RULES);
+    subprocess = start_daemon (&daemon_root);
+    deliver (&daemon_root, "delivery-1");
+    assert_projects_state (&daemon_root, 0, 1, 0);
+    stop_daemon (subprocess);
+    g_clear_object (&subprocess);
+
+    /* The view's identity row was written by refresh, with the view. */
+    journal_before = journal_identity_records (&daemon_root);
+    g_assert_nonnull (strstr (journal_before, "derived_view|account-1|"
+        "projects|"));
+    catalog_before = all_catalog_identities (&daemon_root);
+    g_assert_cmpstr (catalog_before, ==, journal_before);
+    g_free (read_segment (&daemon_root, &journal_length));
+
+    /* A rebuild replays the identity and appends none. */
+    g_assert_cmpint (g_remove (daemon_root.catalog_path), ==, 0);
+    (void)g_remove (catalog_wal_path);
+    subprocess = start_daemon (&daemon_root);
+    assert_projects_state (&daemon_root, 0, 1, 0);
+    stop_daemon (subprocess);
+
+    g_free (read_segment (&daemon_root, &rebuilt_journal_length));
+    journal_after = journal_identity_records (&daemon_root);
+    g_assert_cmpstr (journal_after, ==, journal_before);
+    catalog_after = all_catalog_identities (&daemon_root);
+    g_assert_cmpstr (catalog_after, ==, catalog_before);
+    views_after = query_catalog_string (daemon_root.catalog_path,
+            "SELECT string_agg(view_id, ',') FROM derived_views;");
+    g_assert_cmpstr (views_after, ==, "projects");
+    g_assert_cmpuint (rebuilt_journal_length, ==, journal_length);
+}
+
 static void
 test_wyreboxd_fetches_message_bytes (void)
 {
@@ -2855,6 +2956,9 @@ main (int argc, char **argv)
         test_wyreboxd_adopts_old_journal_once);
     g_test_add_func ("/daemon-api/wyreboxd/exits-dataerr-on-mailbox-guid-clash",
         test_wyreboxd_exits_dataerr_on_mailbox_guid_clash);
+    g_test_add_func ("/daemon-api/wyreboxd/"
+        "view-identity-survives-catalog-rebuild",
+        test_wyreboxd_view_identity_survives_catalog_rebuild);
     g_test_add_func ("/daemon-api/wyreboxd/fetches-message-bytes",
         test_wyreboxd_fetches_message_bytes);
     g_test_add_func ("/daemon-api/wyreboxd/searches-messages",

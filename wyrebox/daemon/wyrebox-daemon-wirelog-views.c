@@ -307,6 +307,18 @@ wyrebox_daemon_wirelog_views_open_catalog (WyreboxDaemonWirelogViews *self,
     return TRUE;
 }
 
+void
+wyrebox_daemon_wirelog_views_set_identity_func (
+    WyreboxDaemonWirelogViews *self, WyreboxDerivedViewIdentityFunc func,
+    gpointer user_data, GDestroyNotify destroy)
+{
+    g_return_if_fail (WYREBOX_IS_DAEMON_WIRELOG_VIEWS (self));
+    g_return_if_fail (self->materializer != NULL);
+
+    wyrebox_derived_view_materializer_set_identity_func (self->materializer,
+        func, user_data, destroy);
+}
+
 static gboolean
 views_prepare (WyreboxDaemonWirelogViews *self, const char *sql,
     duckdb_prepared_statement *out_statement, GError **error)

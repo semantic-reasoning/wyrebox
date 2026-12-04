@@ -292,14 +292,16 @@ generate_mailbox_guid (gpointer user_data, GError **error)
 /*
  * Every account is extracted and refreshed by the first pass, which also
  * covers messages delivered before extraction was configured, rule changes,
- * and refreshes interrupted by a restart.
+ * and refreshes interrupted by a restart. Each refresh gives every view its
+ * mailbox identity before the view's row is written (ADR 0008).
  */
 static gboolean
 attach_wirelog_views (WyreboxDaemonWirelogViews *views,
     WyreboxFactExtractionRules *extraction_rules,
     WyreboxDaemonDeliveryMaterialization *materialization,
     const char *catalog_path, WyreboxLocalObjectStore *object_store,
-    WyreboxJournalWriter *journal_writer, GError **error)
+    WyreboxJournalWriter *journal_writer,
+    WyreboxMailboxIdentityMinter *identity_minter, GError **error)
 {
     g_auto (GStrv) accounts = NULL;
     g_autoptr (WyreboxDaemonFactExtraction) extraction = NULL;
@@ -307,6 +309,9 @@ attach_wirelog_views (WyreboxDaemonWirelogViews *views,
     if (!wyrebox_daemon_wirelog_views_open_catalog (views, catalog_path,
         journal_writer, error))
         return FALSE;
+    wyrebox_daemon_wirelog_views_set_identity_func (views,
+        wyrebox_daemon_mailbox_identity_mint_derived_view,
+        g_object_ref (identity_minter), g_object_unref);
 
     extraction = wyrebox_daemon_fact_extraction_new (catalog_path,
             extraction_rules, object_store, journal_writer, error);
@@ -543,7 +548,7 @@ run_daemon (int argc, char **argv)
 
     if (wirelog_views != NULL && !attach_wirelog_views (wirelog_views,
         extraction_rules, materialization, catalog_path, object_store,
-        journal_writer, &error)) {
+        journal_writer, identity_minter, &error)) {
         g_printerr ("wyreboxd: %s\n", error->message);
         return EX_OSERR;
     }

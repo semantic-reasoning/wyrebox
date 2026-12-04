@@ -83,6 +83,11 @@ typedef gboolean (*WyreboxDerivedViewIdentityFunc) (const gchar *account_id,
  * fails with G_IO_ERROR_FAILED. Without a function no identity row is
  * written.
  *
+ * Install the function before @self is shared: it is read without a lock.
+ * Only a caller whose operations are serialized with catch-up replay may
+ * install one, because the row is written on the materializer's own
+ * connection while catch-up writes the same table on another (ADR 0008).
+ *
  * @func: (nullable): the identity function, or NULL to remove it.
  * @user_data: (closure func): data for @func; owned by @self when @destroy
  *   is set.
