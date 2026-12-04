@@ -159,6 +159,35 @@ void wyrebox_daemon_delivery_materialization_catch_up_or_schedule_retry (
 void wyrebox_daemon_delivery_materialization_stop (
     WyreboxDaemonDeliveryMaterialization *self);
 
+/*
+ * Resolves @account_id's INBOX mailbox id with
+ * wyrebox_delivery_materializer_resolve_inbox_id(), under the internal lock,
+ * which is released before returning. It can therefore wait for an
+ * in-progress catch-up. Must not be called while holding the journal
+ * writer's append lock or a mailbox identity minter's mint lock: the
+ * permitted order is this lock, then the mint lock, then the append lock.
+ *
+ * @out_mailbox_id: (out) (transfer full): the resolved mailbox id.
+ */
+gboolean wyrebox_daemon_delivery_materialization_resolve_inbox_id (
+    WyreboxDaemonDeliveryMaterialization *self,
+    const gchar *account_id,
+    gchar **out_mailbox_id,
+    GError **error);
+
+/*
+ * Lists every `mailboxes` row with
+ * wyrebox_delivery_materializer_list_mailboxes(), with the same locking as
+ * wyrebox_daemon_delivery_materialization_resolve_inbox_id().
+ *
+ * @out_mailboxes: (out) (transfer full) (element-type
+ *   WyreboxDeliveryMaterializerMailboxKey): the rows.
+ */
+gboolean wyrebox_daemon_delivery_materialization_list_mailboxes (
+    WyreboxDaemonDeliveryMaterialization *self,
+    GPtrArray **out_mailboxes,
+    GError **error);
+
 gboolean wyrebox_daemon_delivery_materialization_is_retry_pending (
     WyreboxDaemonDeliveryMaterialization *self);
 

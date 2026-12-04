@@ -712,6 +712,45 @@ wyrebox_daemon_delivery_materialization_catch_up_or_schedule_retry (
     complete_outcome (&outcome);
 }
 
+gboolean
+wyrebox_daemon_delivery_materialization_resolve_inbox_id (
+    WyreboxDaemonDeliveryMaterialization *self, const gchar *account_id,
+    gchar **out_mailbox_id, GError **error)
+{
+    gboolean ok = FALSE;
+
+    g_return_val_if_fail (WYREBOX_IS_DAEMON_DELIVERY_MATERIALIZATION (self),
+        FALSE);
+    g_return_val_if_fail (account_id != NULL, FALSE);
+    g_return_val_if_fail (out_mailbox_id != NULL, FALSE);
+
+    g_mutex_lock (&self->lock);
+    ok = wyrebox_delivery_materializer_resolve_inbox_id (self->materializer,
+            account_id, out_mailbox_id, error);
+    g_mutex_unlock (&self->lock);
+
+    return ok;
+}
+
+gboolean
+wyrebox_daemon_delivery_materialization_list_mailboxes (
+    WyreboxDaemonDeliveryMaterialization *self, GPtrArray **out_mailboxes,
+    GError **error)
+{
+    gboolean ok = FALSE;
+
+    g_return_val_if_fail (WYREBOX_IS_DAEMON_DELIVERY_MATERIALIZATION (self),
+        FALSE);
+    g_return_val_if_fail (out_mailboxes != NULL, FALSE);
+
+    g_mutex_lock (&self->lock);
+    ok = wyrebox_delivery_materializer_list_mailboxes (self->materializer,
+            out_mailboxes, error);
+    g_mutex_unlock (&self->lock);
+
+    return ok;
+}
+
 void
 wyrebox_daemon_delivery_materialization_stop (
     WyreboxDaemonDeliveryMaterialization *self)
