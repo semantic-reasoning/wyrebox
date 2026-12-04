@@ -1,6 +1,7 @@
 #pragma once
 
 #include "wyrebox-daemon-delivery-materialization.h"
+#include "wyrebox-derived-view-materializer.h"
 #include "wyrebox-eml-ingestor.h"
 #include "wyrebox-journal-writer.h"
 #include "wyrebox-mailbox-identity-minter.h"
@@ -44,6 +45,36 @@ void wyrebox_daemon_mailbox_identity_install_delivery_minting (
     WyreboxEmlIngestor *ingestor,
     WyreboxMailboxIdentityMinter *minter,
     WyreboxDaemonDeliveryMaterialization *materialization);
+
+/*
+ * A #WyreboxDerivedViewIdentityFunc that gives a derived view its mailbox
+ * identity (ADR 0008): it mints the identity when @user_data, the
+ * #WyreboxMailboxIdentityMinter, lacks the key, and reports the key's first
+ * identity record, so the derived-view materializer writes the identity row
+ * as catch-up replay would. A minted identity is logged.
+ *
+ * The materializer calls it inside its DuckDB transaction during a refresh,
+ * which runs with the delivery materialization lock held; it takes only the
+ * mint lock and the journal writer's append lock, so the lock order of
+ * wyrebox_mailbox_identity_minter_ensure() holds.
+ *
+ * Fails with the errors of wyrebox_mailbox_identity_minter_ensure_record():
+ * G_IO_ERROR_BUSY when the identity cannot be appended, which fails the
+ * refresh so it is retried.
+ *
+ * @user_data: (transfer none): the minter.
+ * @out_guid: (out) (transfer full): the view's GUID; required.
+ * @out_journal_offset: (out) (optional): start offset of the identity record.
+ * @out_journal_sequence: (out) (optional): sequence of the identity record.
+ */
+gboolean wyrebox_daemon_mailbox_identity_mint_derived_view (
+    const gchar *account_id,
+    const gchar *view_id,
+    gpointer user_data,
+    gchar **out_guid,
+    guint64 *out_journal_offset,
+    guint64 *out_journal_sequence,
+    GError **error);
 
 /*
  * Startup adoption (ADR 0008 item 10): appends an identity for every

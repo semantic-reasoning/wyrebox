@@ -2,6 +2,7 @@
 
 #include "wyrebox-daemon-config.h"
 #include "wyrebox-daemon-wirelog-predicate-query-service.h"
+#include "wyrebox-derived-view-materializer.h"
 #include "wyrebox-journal-writer.h"
 
 #include <glib-object.h>
@@ -61,6 +62,25 @@ gboolean wyrebox_daemon_wirelog_views_open_catalog (
     const char *catalog_path,
     WyreboxJournalWriter *journal_writer,
     GError **error);
+
+/*
+ * Installs @func as the identity function of the views' derived-view
+ * materializer (see wyrebox_derived_view_materializer_set_identity_func()),
+ * so every refresh gives each view its mailbox identity before the view's
+ * row is written. Call it after wyrebox_daemon_wirelog_views_open_catalog()
+ * and before the views are refreshed; refreshes must be serialized with
+ * catch-up replay, as wyrebox_daemon_delivery_materialization_set_refresh_func()
+ * does.
+ *
+ * @user_data: (closure func): owned by the views when @destroy is set.
+ * @destroy: (nullable): frees @user_data when replaced or when the views are
+ *   disposed.
+ */
+void wyrebox_daemon_wirelog_views_set_identity_func (
+    WyreboxDaemonWirelogViews *self,
+    WyreboxDerivedViewIdentityFunc func,
+    gpointer user_data,
+    GDestroyNotify destroy);
 
 /*
  * Returns: (transfer full): the accounts known to the catalog, in ascending

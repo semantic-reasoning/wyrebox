@@ -69,6 +69,31 @@ wyrebox_daemon_mailbox_identity_mint_delivery_inbox (
                error);
 }
 
+gboolean
+wyrebox_daemon_mailbox_identity_mint_derived_view (const gchar *account_id,
+    const gchar *view_id, gpointer user_data, gchar **out_guid,
+    guint64 *out_journal_offset, guint64 *out_journal_sequence,
+    GError **error)
+{
+    WyreboxMailboxIdentityMinter *minter = user_data;
+    gboolean appended = FALSE;
+
+    g_return_val_if_fail (WYREBOX_IS_MAILBOX_IDENTITY_MINTER (minter), FALSE);
+    g_return_val_if_fail (out_guid != NULL, FALSE);
+    g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
+
+    if (!wyrebox_mailbox_identity_minter_ensure_record (minter, account_id,
+        WYREBOX_MAILBOX_IDENTITY_NAMESPACE_DERIVED_VIEW, view_id, &appended,
+        out_guid, out_journal_offset, out_journal_sequence, error))
+        return FALSE;
+
+    if (appended) {
+        g_message ("minted mailbox identity %s for derived view %s of %s",
+            *out_guid, view_id, account_id);
+    }
+    return TRUE;
+}
+
 typedef struct
 {
     WyreboxMailboxIdentityMinter *minter;

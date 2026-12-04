@@ -1,7 +1,10 @@
 #include "wyrebox-daemon-config.h"
 #include "wyrebox-daemon-wirelog-views.h"
+#include "wyrebox-daemon-mailbox-identity-adoption.h"
 #include "wyrebox-duckdb-shared.h"
+#include "wyrebox-journal-reader.h"
 #include "wyrebox-journal-writer.h"
+#include "wyrebox-mailbox-identity-minter.h"
 #include "wyrebox-schema-metadata-store.h"
 #include "wyrebox-schema-migration.h"
 #include "wyrebox-wirelog-derived-membership.h"
@@ -687,11 +690,102 @@ test_example_config_loads (void)
     g_assert_no_error (error);
 }
 
+static gchar *
+generate_view_guid (gpointer user_data, GError **error)
+{
+    gint *counter = user_data;
+
+    (*counter)++;
+    return g_strdup_printf ("01890a5d-ac96-7000-8000-%012x", *counter);
+}
+
+static guint
+count_identity_records (ViewsFixture *fixture)
+{
+    g_autofree gchar *journal_root = g_build_filename (fixture->root,
+            "journal", NULL);
+    g_autoptr (WyreboxJournalReader) reader = NULL;
+    g_autoptr (GError) error = NULL;
+    guint count = 0;
+
+    reader = wyrebox_journal_reader_new (journal_root, &error);
+    g_assert_no_error (error);
+    for (;;) {
+        g_auto (WyreboxJournalRecord) record = { 0 };
+        gboolean eof = FALSE;
+
+        if (!wyrebox_journal_reader_read_next (reader, &record, &eof,
+            &error)) {
+            g_assert_no_error (error);
+            g_assert_true (eof);
+            return count;
+        }
+        if (record.event_type ==
+            WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED)
+            count++;
+    }
+}
+
+static void
+test_refresh_gives_views_their_identities (ViewsFixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (WyreboxDaemonWirelogViews) views = open_views (fixture);
+    g_autoptr (WyreboxMailboxIdentityMinter) minter = NULL;
+    g_autoptr (GError) error = NULL;
+    g_autofree gchar *journal_root = g_build_filename (fixture->root,
+            "journal", NULL);
+    g_autofree gchar *identities = NULL;
+    g_autofree gchar *again = NULL;
+    gint counter = 0;
+
+    (void)user_data;
+
+    minter = wyrebox_mailbox_identity_minter_new (journal_root,
+            fixture->writer, generate_view_guid, &counter, NULL, &error);
+    g_assert_no_error (error);
+    wyrebox_daemon_wirelog_views_set_identity_func (views,
+        wyrebox_daemon_mailbox_identity_mint_derived_view,
+        g_object_ref (minter), g_object_unref);
+
+    /* No delivery: the refresh alone makes each view's identity visible. */
+    g_test_expect_message (NULL, G_LOG_LEVEL_MESSAGE,
+        "minted mailbox identity * for derived view * of account-1");
+    g_test_expect_message (NULL, G_LOG_LEVEL_MESSAGE,
+        "minted mailbox identity * for derived view * of account-1");
+    refresh (views, "account-1");
+    g_test_assert_expected_messages ();
+    identities = query_rows (fixture,
+            "SELECT i.namespace_kind, i.namespace_id, "
+            "i.journal_sequence > 0 FROM mailbox_identities i "
+            "JOIN derived_views v ON v.account_id = i.account_id "
+            "AND v.view_id = i.namespace_id "
+            "ORDER BY i.namespace_id;");
+    g_assert_cmpstr (identities, ==,
+        "derived_view,ops,true; derived_view,projects,true");
+    g_assert_cmpuint (count_identity_records (fixture), ==, 2);
+
+    /* Refreshing again appends nothing and keeps the rows. */
+    refresh (views, "account-1");
+    g_assert_cmpuint (count_identity_records (fixture), ==, 2);
+    again = query_rows (fixture,
+            "SELECT i.namespace_kind, i.namespace_id, "
+            "i.journal_sequence > 0 FROM mailbox_identities i "
+            "JOIN derived_views v ON v.account_id = i.account_id "
+            "AND v.view_id = i.namespace_id "
+            "ORDER BY i.namespace_id;");
+    g_assert_cmpstr (again, ==, identities);
+    g_assert_cmpint (counter, ==, 2);
+}
+
 int
 main (int argc, char **argv)
 {
     g_test_init (&argc, &argv, NULL);
 
+    g_test_add ("/daemon-api/wirelog-views/refresh-gives-views-identities",
+        ViewsFixture, NULL, views_fixture_set_up,
+        test_refresh_gives_views_their_identities, views_fixture_tear_down);
     g_test_add ("/daemon-api/wirelog-views/refresh-from-facts", ViewsFixture,
         NULL, views_fixture_set_up,
         test_refresh_derives_views_from_materialized_facts,

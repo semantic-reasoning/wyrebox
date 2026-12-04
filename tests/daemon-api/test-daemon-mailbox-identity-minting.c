@@ -2,6 +2,7 @@
 #include "wyrebox-daemon-delivery-materialization.h"
 #include "wyrebox-daemon-mailbox-identity-adoption.h"
 #include "wyrebox-daemon-runtime.h"
+#include "wyrebox-derived-view-materializer.h"
 #include "wyrebox-duckdb-shared.h"
 #include "wyrebox-eml-ingestor.h"
 #include "wyrebox-journal-reader.h"
@@ -161,8 +162,10 @@ deliver (Fixture *fixture, const gchar *delivery_id, const gchar *account_id,
 }
 
 /*
- * Lists the journal as "D" for MessageDelivered and
- * "I:<account>:<namespace id>:<guid>" for MailboxIdentityAssigned, joined by
+ * Lists the journal as "D" for MessageDelivered, "A" for MessageAppended,
+ * "M" for DerivedViewMembershipChanged, "I:<account>:<namespace id>:<guid>"
+ * for the MailboxIdentityAssigned record of a mailbox and
+ * "V:<account>:<view id>:<guid>" for that of a derived view, joined by
  * spaces.
  */
 static gchar *
@@ -198,11 +201,18 @@ journal_summary (Fixture *fixture)
             g_assert_true (wyrebox_mailbox_identity_assigned_payload_decode (
                     record.payload, &payload, &error));
             g_assert_no_error (error);
-            g_assert_cmpint (payload.namespace_kind, ==,
-                WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX);
-            g_string_append_printf (summary, "I:%s:%s:%s",
+            g_assert_true (payload.namespace_kind ==
+                WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX ||
+                payload.namespace_kind ==
+                WYREBOX_MAILBOX_IDENTITY_NAMESPACE_DERIVED_VIEW);
+            g_string_append_printf (summary, "%s:%s:%s:%s",
+                payload.namespace_kind ==
+                WYREBOX_MAILBOX_IDENTITY_NAMESPACE_DERIVED_VIEW ? "V" : "I",
                 payload.account_id, payload.namespace_id,
                 payload.mailbox_guid);
+        } else if (record.event_type ==
+            WYREBOX_JOURNAL_EVENT_DERIVED_VIEW_MEMBERSHIP_CHANGED) {
+            g_string_append (summary, "M");
         } else {
             g_string_append_printf (summary, "?%d", record.event_type);
         }
@@ -695,6 +705,297 @@ test_adoption_refuses_unusable_account (Fixture *fixture,
     g_assert_nonnull (strstr (error->message, "account-\\377"));
 }
 
+/*
+ * A refresh function that refreshes the derived view "view-1" of each
+ * account through a derived-view materializer whose identity function is
+ * wyrebox_daemon_mailbox_identity_mint_derived_view(), as wyreboxd wires the
+ * Wirelog views. While @fail_after_mint is positive, each call mints and then
+ * fails, so the materializer rolls back after the identity is durable.
+ */
+typedef struct
+{
+    WyreboxDerivedViewMaterializer *materializer;
+    WyreboxMailboxIdentityMinter *minter;
+    gint fail_after_mint;
+} ViewRefresh;
+
+static void
+view_refresh_free (gpointer data)
+{
+    ViewRefresh *refresh = data;
+
+    g_clear_object (&refresh->materializer);
+    g_clear_object (&refresh->minter);
+    g_free (refresh);
+}
+
+static gboolean
+mint_view_then_maybe_fail (const gchar *account_id, const gchar *view_id,
+    gpointer user_data, gchar **out_guid, guint64 *out_journal_offset,
+    guint64 *out_journal_sequence, GError **error)
+{
+    ViewRefresh *refresh = user_data;
+
+    if (!wyrebox_daemon_mailbox_identity_mint_derived_view (account_id,
+        view_id, refresh->minter, out_guid, out_journal_offset,
+        out_journal_sequence, error))
+        return FALSE;
+    if (refresh->fail_after_mint <= 0)
+        return TRUE;
+
+    refresh->fail_after_mint--;
+    g_clear_pointer (out_guid, g_free);
+    g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+        "view write failed after the identity was minted");
+    return FALSE;
+}
+
+static gboolean
+refresh_view (const char *account_id, gpointer user_data, GError **error)
+{
+    ViewRefresh *refresh = user_data;
+    g_autoptr (GPtrArray) memberships = g_ptr_array_new ();
+    g_autoptr (GPtrArray) changes = NULL;
+
+    return wyrebox_derived_view_materializer_refresh_memberships_with_changes
+               (refresh->materializer, account_id, "view-1", "View One",
+               "wirelog:view-1",
+               "sha256:"
+               "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+               1000, memberships, &changes, error);
+}
+
+static ViewRefresh *
+install_view_refresh (Fixture *fixture)
+{
+    g_autoptr (GError) error = NULL;
+    ViewRefresh *refresh = g_new0 (ViewRefresh, 1);
+
+    refresh->materializer = wyrebox_derived_view_materializer_new_duckdb (
+        fixture->catalog_path, &error);
+    g_assert_no_error (error);
+    refresh->minter = g_object_ref (fixture->minter);
+    wyrebox_derived_view_materializer_set_identity_func (
+        refresh->materializer, mint_view_then_maybe_fail, refresh, NULL);
+    wyrebox_daemon_delivery_materialization_set_refresh_func (
+        fixture->materialization, refresh_view, refresh, view_refresh_free);
+    return refresh;
+}
+
+static void
+catch_up (Fixture *fixture)
+{
+    g_autoptr (GError) error = NULL;
+
+    g_assert_true (wyrebox_daemon_delivery_materialization_catch_up (
+            fixture->materialization, &error));
+    g_assert_no_error (error);
+}
+
+/*
+ * Lists the identity rows as "<kind>:<namespace id>=<guid>@<offset>:<seq>",
+ * the derived_views rows and the checkpoint sequence.
+ */
+static gchar *
+view_state (Fixture *fixture)
+{
+    duckdb_database database = NULL;
+    duckdb_connection connection = NULL;
+    duckdb_result result;
+    char *identities = NULL;
+    char *views = NULL;
+    char *checkpoint = NULL;
+    gchar *state = NULL;
+
+    g_assert_true (wyrebox_duckdb_open_shared (fixture->catalog_path,
+        &database, NULL));
+    g_assert_cmpint (duckdb_connect (database, &connection), ==,
+        DuckDBSuccess);
+    g_assert_cmpint (duckdb_query (connection,
+        "SELECT (SELECT COALESCE(string_agg(namespace_kind || ':' || "
+        "namespace_id || '=' || mailbox_guid || '@' || journal_offset || ':' "
+        "|| journal_sequence, ' ' ORDER BY namespace_kind, namespace_id), '') "
+        "FROM mailbox_identities), "
+        "(SELECT COALESCE(string_agg(view_id, ' ' ORDER BY view_id), '') "
+        "FROM derived_views), "
+        "(SELECT COALESCE(MAX(journal_sequence)::VARCHAR, '') "
+        "FROM materialization_checkpoint);", &result), ==, DuckDBSuccess);
+    identities = duckdb_value_varchar (&result, 0, 0);
+    views = duckdb_value_varchar (&result, 1, 0);
+    checkpoint = duckdb_value_varchar (&result, 2, 0);
+    state = g_strdup_printf ("identities[%s] views[%s] checkpoint[%s]",
+            identities, views, checkpoint);
+    duckdb_free (identities);
+    duckdb_free (views);
+    duckdb_free (checkpoint);
+    duckdb_destroy_result (&result);
+    duckdb_disconnect (&connection);
+    duckdb_close (&database);
+    return state;
+}
+
+/* Finds the start offset of the record with @sequence. */
+static guint64
+record_offset (Fixture *fixture, guint64 sequence)
+{
+    g_autoptr (WyreboxJournalReader) reader = NULL;
+    g_autoptr (GError) error = NULL;
+
+    reader = wyrebox_journal_reader_new (fixture->journal_root, &error);
+    g_assert_no_error (error);
+    for (;;) {
+        g_auto (WyreboxJournalRecord) record = { 0 };
+        gboolean eof = FALSE;
+
+        g_assert_true (wyrebox_journal_reader_read_next (reader, &record,
+            &eof, &error));
+        g_assert_no_error (error);
+        if (record.sequence == sequence)
+            return record.offset;
+    }
+}
+
+static gchar *
+expected_view_state (Fixture *fixture, const gchar *view_guid,
+    guint64 checkpoint)
+{
+    return g_strdup_printf ("identities[derived_view:view-1=%s@%"
+               G_GUINT64_FORMAT ":3 mailbox:inbox:account-1=" GUID (1)
+               "@0:1] views[view-1] checkpoint[%" G_GUINT64_FORMAT "]",
+               view_guid, record_offset (fixture, 3), checkpoint);
+}
+
+static void
+test_view_identity_applied_by_refresh (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (GError) error = NULL;
+    g_autofree gchar *summary = NULL;
+    g_autofree gchar *state = NULL;
+    g_autofree gchar *expected = NULL;
+    g_autofree gchar *again = NULL;
+    g_autofree gchar *replayed = NULL;
+    g_autofree gchar *replayed_expected = NULL;
+
+    install_view_refresh (fixture);
+    g_assert_true (deliver (fixture, "delivery-1", "account-1", &error));
+    g_assert_no_error (error);
+
+    g_test_expect_message (NULL, G_LOG_LEVEL_MESSAGE,
+        "minted mailbox identity " GUID (2)
+        " for derived view view-1 of account-1");
+    catch_up (fixture);
+    g_test_assert_expected_messages ();
+
+    /* The refresh wrote the identity with its view; no delivery followed. */
+    summary = journal_summary (fixture);
+    g_assert_cmpstr (summary, ==,
+        "I:account-1:inbox:account-1:" GUID (1) " D "
+        "V:account-1:view-1:" GUID (2));
+    state = view_state (fixture);
+    expected = expected_view_state (fixture, GUID (2), 2);
+    g_assert_cmpstr (state, ==, expected);
+
+    /* Refreshing again appends nothing. */
+    wyrebox_daemon_delivery_materialization_queue_refresh (
+        fixture->materialization, "account-1");
+    catch_up (fixture);
+    again = journal_summary (fixture);
+    g_assert_cmpstr (again, ==, summary);
+
+    /* Replay found the row the refresh wrote and only moved the checkpoint. */
+    replayed = view_state (fixture);
+    replayed_expected = expected_view_state (fixture, GUID (2), 3);
+    g_assert_cmpstr (replayed, ==, replayed_expected);
+}
+
+static void
+test_view_refresh_rollback_leaves_orphan_identity (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (GError) error = NULL;
+    g_autofree gchar *summary = NULL;
+    g_autofree gchar *failed = NULL;
+    g_autofree gchar *state = NULL;
+    g_autofree gchar *expected = NULL;
+    g_autofree gchar *again = NULL;
+    ViewRefresh *refresh = install_view_refresh (fixture);
+
+    refresh->fail_after_mint = 1;
+    g_assert_true (deliver (fixture, "delivery-1", "account-1", &error));
+    g_assert_no_error (error);
+
+    g_test_expect_message (NULL, G_LOG_LEVEL_MESSAGE,
+        "minted mailbox identity*");
+    g_test_expect_message (NULL, G_LOG_LEVEL_WARNING,
+        "delivery materialization held account account-1 at virtual mailbox "
+        "refresh: view write failed after the identity was minted*");
+    catch_up (fixture);
+    g_test_assert_expected_messages ();
+
+    /* The identity record is durable, but neither row was committed. */
+    summary = journal_summary (fixture);
+    g_assert_cmpstr (summary, ==,
+        "I:account-1:inbox:account-1:" GUID (1) " D "
+        "V:account-1:view-1:" GUID (2));
+    failed = view_state (fixture);
+    g_assert_cmpstr (failed, ==,
+        "identities[mailbox:inbox:account-1=" GUID (1) "@0:1] views[] "
+        "checkpoint[2]");
+
+    /* The retry pass applies the orphan record, then refreshes. */
+    catch_up (fixture);
+    again = journal_summary (fixture);
+    g_assert_cmpstr (again, ==, summary);
+    g_assert_cmpint (fixture->guid_counter, ==, 2);
+    state = view_state (fixture);
+    expected = expected_view_state (fixture, GUID (2), 3);
+    g_assert_cmpstr (state, ==, expected);
+}
+
+static void
+test_view_identity_append_failure_holds_refresh (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (GError) error = NULL;
+    g_autofree gchar *failed = NULL;
+    g_autofree gchar *summary = NULL;
+    g_autofree gchar *state = NULL;
+    g_autofree gchar *expected = NULL;
+    gint countdown = 1;
+
+    install_view_refresh (fixture);
+    g_assert_true (deliver (fixture, "delivery-1", "account-1", &error));
+    g_assert_no_error (error);
+
+    /* The next append is the view's identity, during the refresh. */
+    wyrebox_journal_writer_set_test_append_hook (fixture->writer,
+        fail_nth_append, &countdown, NULL);
+    g_test_expect_message (NULL, G_LOG_LEVEL_WARNING,
+        "mailbox identity append for account-1 failed: disk full");
+    g_test_expect_message (NULL, G_LOG_LEVEL_WARNING,
+        "delivery materialization held account account-1 at virtual mailbox "
+        "refresh: mailbox identity append failed*");
+    catch_up (fixture);
+    g_test_assert_expected_messages ();
+    failed = view_state (fixture);
+    g_assert_cmpstr (failed, ==,
+        "identities[mailbox:inbox:account-1=" GUID (1) "@0:1] views[] "
+        "checkpoint[2]");
+
+    g_test_expect_message (NULL, G_LOG_LEVEL_MESSAGE,
+        "minted mailbox identity*");
+    catch_up (fixture);
+    g_test_assert_expected_messages ();
+    summary = journal_summary (fixture);
+    g_assert_cmpstr (summary, ==,
+        "I:account-1:inbox:account-1:" GUID (1) " D "
+        "V:account-1:view-1:" GUID (3));
+    state = view_state (fixture);
+    expected = expected_view_state (fixture, GUID (3), 2);
+    g_assert_cmpstr (state, ==, expected);
+}
+
 #define ADD_MINTING_TEST(path, func) \
         g_test_add ("/daemon/mailbox-identity-minting/" path, Fixture, NULL, \
             fixture_set_up, func, fixture_tear_down)
@@ -728,6 +1029,13 @@ main (int argc, char **argv)
         test_adoption_refuses_unusable_account);
     ADD_MINTING_TEST ("failed-identity-append-is-temporary",
         test_failed_identity_append_is_temporary);
+
+    ADD_MINTING_TEST ("view-identity-applied-by-refresh",
+        test_view_identity_applied_by_refresh);
+    ADD_MINTING_TEST ("view-refresh-rollback-leaves-orphan-identity",
+        test_view_refresh_rollback_leaves_orphan_identity);
+    ADD_MINTING_TEST ("view-identity-append-failure-holds-refresh",
+        test_view_identity_append_failure_holds_refresh);
 
     return g_test_run ();
 }
