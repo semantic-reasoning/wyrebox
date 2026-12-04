@@ -2,12 +2,14 @@
 #include "wyrebox-daemon-delivery-materialization.h"
 #include "wyrebox-daemon-mailbox-identity-adoption.h"
 #include "wyrebox-daemon-runtime.h"
+#include "wyrebox-duckdb-shared.h"
 #include "wyrebox-eml-ingestor.h"
 #include "wyrebox-journal-reader.h"
 #include "wyrebox-journal-writer.h"
 #include "wyrebox-local-object-store.h"
 #include "wyrebox-mailbox-identity-assigned-payload.h"
 #include "wyrebox-mailbox-identity-minter.h"
+#include "wyrebox-message-appended-payload.h"
 #include "wyrebox-postfix-lmtp-reply.h"
 #include "wyrebox-postfix-pipe-outcome.h"
 
@@ -186,6 +188,9 @@ journal_summary (Fixture *fixture)
             g_string_append_c (summary, ' ');
         if (record.event_type == WYREBOX_JOURNAL_EVENT_MESSAGE_DELIVERED) {
             g_string_append (summary, "D");
+        } else if (record.event_type ==
+            WYREBOX_JOURNAL_EVENT_MESSAGE_APPENDED) {
+            g_string_append (summary, "A");
         } else if (record.event_type ==
             WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED) {
             g_auto (WyreboxMailboxIdentityAssignedPayload) payload = { 0 };
@@ -505,6 +510,191 @@ test_failed_identity_append_is_temporary (Fixture *fixture,
     g_assert_cmpint (lmtp_reply.reply_code, ==, 451);
 }
 
+/*
+ * Journals deliveries the way a daemon without mailbox identities did. The
+ * pre-append function stays removed until fixture_open() installs it again.
+ */
+static void
+deliver_unminted (Fixture *fixture, const gchar *delivery_id,
+    const gchar *account_id)
+{
+    g_autoptr (GError) error = NULL;
+
+    wyrebox_eml_ingestor_set_pre_append_func (fixture->ingestor, NULL, NULL,
+        NULL);
+    g_assert_true (deliver (fixture, delivery_id, account_id, &error));
+    g_assert_no_error (error);
+}
+
+/* Journals an APPEND the way a daemon without mailbox identities did. */
+static void
+journal_append_unminted (Fixture *fixture, const gchar *account_id,
+    const gchar *mailbox_id)
+{
+    WyreboxMessageAppendedPayload payload = {
+        .account_id = (char *)account_id,
+        .mailbox_id = (char *)mailbox_id,
+        .uidvalidity = 1,
+        .uid = 1,
+        .object_key =
+            (char *)"sha256:"
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        .size_bytes = 1,
+    };
+    g_autoptr (GBytes) bytes = NULL;
+    g_autoptr (GError) error = NULL;
+    guint64 offset = 0;
+    guint64 sequence = 0;
+
+    bytes = wyrebox_message_appended_payload_encode (&payload, &error);
+    g_assert_no_error (error);
+    g_assert_true (wyrebox_journal_writer_append (fixture->writer,
+        WYREBOX_JOURNAL_EVENT_MESSAGE_APPENDED, bytes, &offset, &sequence,
+        &error));
+    g_assert_no_error (error);
+}
+
+static guint
+adopt (Fixture *fixture)
+{
+    g_autoptr (GError) error = NULL;
+    guint adopted = G_MAXUINT;
+
+    g_assert_true (wyrebox_daemon_mailbox_identity_adopt (fixture->minter,
+        fixture->materialization, fixture->writer, fixture->journal_root,
+        &adopted, &error));
+    g_assert_no_error (error);
+    return adopted;
+}
+
+static void
+test_adoption_mints_every_unidentified_key (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autofree gchar *summary = NULL;
+    g_autofree gchar *again = NULL;
+
+    deliver_unminted (fixture, "delivery-1", "account-1");
+    deliver_unminted (fixture, "delivery-2", "account-1");
+    deliver_unminted (fixture, "delivery-3", "account-2");
+    journal_append_unminted (fixture, "account-4", "inbox:account-4");
+    journal_append_unminted (fixture, "account-1", "sent-1");
+    fixture_close (fixture);
+    exec_catalog_sql (fixture->catalog_path,
+        "INSERT INTO accounts (account_id) VALUES ('account-3');"
+        "INSERT INTO mailboxes (mailbox_id, account_id, imap_name, "
+        "is_selectable, is_visible) "
+        "VALUES ('archive-3', 'account-3', 'Archive', TRUE, TRUE);");
+    fixture_open (fixture);
+
+    /* Catalog rows first, then journal keys in journal order. */
+    g_assert_cmpuint (adopt (fixture), ==, 5);
+    summary = journal_summary (fixture);
+    g_assert_cmpstr (summary, ==,
+        "D D D A A "
+        "I:account-3:archive-3:" GUID (1) " "
+        "I:account-1:inbox:account-1:" GUID (2) " "
+        "I:account-2:inbox:account-2:" GUID (3) " "
+        "I:account-4:inbox:account-4:" GUID (4) " "
+        "I:account-1:sent-1:" GUID (5));
+
+    /* A restart adopts nothing. */
+    fixture_close (fixture);
+    fixture_open (fixture);
+    g_assert_cmpuint (adopt (fixture), ==, 0);
+    again = journal_summary (fixture);
+    g_assert_cmpstr (again, ==, summary);
+}
+
+static void
+test_adoption_uses_seeded_inbox_id (Fixture *fixture, gconstpointer user_data)
+{
+    g_autofree gchar *summary = NULL;
+
+    deliver_unminted (fixture, "delivery-1", "account-b");
+    /* An APPEND to the fallback id, journaled before it was refused. */
+    journal_append_unminted (fixture, "account-b", "inbox:account-b");
+    fixture_close (fixture);
+    exec_catalog_sql (fixture->catalog_path,
+        "INSERT INTO accounts (account_id) VALUES ('account-b');"
+        "INSERT INTO mailboxes (mailbox_id, account_id, imap_name, "
+        "is_selectable, is_visible) "
+        "VALUES ('inbox-b', 'account-b', 'INBOX', TRUE, TRUE);");
+    fixture_open (fixture);
+
+    g_assert_cmpuint (adopt (fixture), ==, 1);
+    summary = journal_summary (fixture);
+    g_assert_cmpstr (summary, ==, "D A I:account-b:inbox-b:" GUID (1));
+}
+
+static gchar *
+catalog_identities (Fixture *fixture)
+{
+    duckdb_database database = NULL;
+    duckdb_connection connection = NULL;
+    duckdb_result result;
+    char *value = NULL;
+    gchar *identities = NULL;
+
+    g_assert_true (wyrebox_duckdb_open_shared (fixture->catalog_path,
+        &database, NULL));
+    g_assert_cmpint (duckdb_connect (database, &connection), ==,
+        DuckDBSuccess);
+    g_assert_cmpint (duckdb_query (connection,
+        "SELECT COALESCE(string_agg(account_id || ':' || namespace_id, ' ' "
+        "ORDER BY account_id, namespace_id), '') FROM mailbox_identities;",
+        &result), ==, DuckDBSuccess);
+    value = duckdb_value_varchar (&result, 0, 0);
+    identities = g_strdup (value);
+    duckdb_free (value);
+    duckdb_destroy_result (&result);
+    duckdb_disconnect (&connection);
+    duckdb_close (&database);
+    return identities;
+}
+
+static void
+test_adoption_reaches_held_account (Fixture *fixture, gconstpointer user_data)
+{
+    g_autoptr (GError) error = NULL;
+    g_autofree gchar *identities = NULL;
+
+    /* The APPEND to a missing mailbox holds account-1 before its INBOX. */
+    journal_append_unminted (fixture, "account-1", "sent-1");
+    deliver_unminted (fixture, "delivery-1", "account-1");
+    g_test_expect_message (NULL, G_LOG_LEVEL_WARNING,
+        "delivery materialization held account account-1*");
+    g_assert_true (wyrebox_daemon_delivery_materialization_catch_up (
+            fixture->materialization, &error));
+    g_assert_no_error (error);
+    g_test_assert_expected_messages ();
+
+    g_assert_cmpuint (adopt (fixture), ==, 2);
+    /* Still held; the repeated failure is not logged again. */
+    g_assert_true (wyrebox_daemon_delivery_materialization_catch_up (
+            fixture->materialization, &error));
+    g_assert_no_error (error);
+
+    identities = catalog_identities (fixture);
+    g_assert_cmpstr (identities, ==,
+        "account-1:inbox:account-1 account-1:sent-1");
+}
+
+static void
+test_adoption_refuses_unusable_account (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (GError) error = NULL;
+
+    journal_append_unminted (fixture, "account-\xff", "sent-1");
+    g_assert_false (wyrebox_daemon_mailbox_identity_adopt (fixture->minter,
+        fixture->materialization, fixture->writer, fixture->journal_root,
+        NULL, &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+    g_assert_true (g_utf8_validate (error->message, -1, NULL));
+    g_assert_nonnull (strstr (error->message, "account-\\377"));
+}
+
 #define ADD_MINTING_TEST(path, func) \
         g_test_add ("/daemon/mailbox-identity-minting/" path, Fixture, NULL, \
             fixture_set_up, func, fixture_tear_down)
@@ -528,6 +718,14 @@ main (int argc, char **argv)
         test_crash_between_appends_leaves_one_identity);
     ADD_MINTING_TEST ("torn-identity-after-committed-records-is-recovered",
         test_torn_identity_after_committed_records_is_recovered);
+    ADD_MINTING_TEST ("adoption-mints-every-unidentified-key",
+        test_adoption_mints_every_unidentified_key);
+    ADD_MINTING_TEST ("adoption-uses-seeded-inbox-id",
+        test_adoption_uses_seeded_inbox_id);
+    ADD_MINTING_TEST ("adoption-reaches-held-account",
+        test_adoption_reaches_held_account);
+    ADD_MINTING_TEST ("adoption-refuses-unusable-account",
+        test_adoption_refuses_unusable_account);
     ADD_MINTING_TEST ("failed-identity-append-is-temporary",
         test_failed_identity_append_is_temporary);
 

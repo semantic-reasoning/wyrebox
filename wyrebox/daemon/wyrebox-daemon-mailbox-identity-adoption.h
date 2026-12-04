@@ -2,6 +2,7 @@
 
 #include "wyrebox-daemon-delivery-materialization.h"
 #include "wyrebox-eml-ingestor.h"
+#include "wyrebox-journal-writer.h"
 #include "wyrebox-mailbox-identity-minter.h"
 
 #include <glib-object.h>
@@ -43,6 +44,43 @@ void wyrebox_daemon_mailbox_identity_install_delivery_minting (
     WyreboxEmlIngestor *ingestor,
     WyreboxMailboxIdentityMinter *minter,
     WyreboxDaemonDeliveryMaterialization *materialization);
+
+/*
+ * Startup adoption (ADR 0008 item 10): appends an identity for every
+ * mailbox key that has none, so mailboxes created before identities existed
+ * get one. The keys are every row of the catalog's mailboxes table, then,
+ * in journal order up to the journal's durable end, the INBOX of each
+ * account named by a MessageDelivered record and the mailbox_id of each
+ * MessageAppended record. INBOXes go through the same resolution as
+ * wyrebox_daemon_mailbox_identity_mint_delivery_inbox(), so a fallback
+ * "inbox:<account>" id names the account's materialized INBOX when it has
+ * one. Records without an account are skipped: their INBOX rows already
+ * exist. Keys that already have an identity append nothing, so a second
+ * adoption appends nothing.
+ *
+ * Run it after the first catch-up and before anything else can append;
+ * another catch-up then materializes the adopted identities. Derived views
+ * are not adopted here.
+ *
+ * @out_adopted: (out) (optional): the number of identities appended.
+ *
+ * The journal is read once more after the minter's own rebuild; each
+ * account's INBOX is resolved at most once.
+ *
+ * Fails with G_IO_ERROR_INVALID_DATA for a key that can never have an
+ * identity (an empty or non-UTF-8 account or mailbox id) and for an INBOX the
+ * catalog cannot resolve consistently, and otherwise with the errors of the
+ * catalog lookup, the journal reader, the payload decoders and
+ * wyrebox_mailbox_identity_minter_ensure(). Identities appended before a
+ * failure stay durable.
+ */
+gboolean wyrebox_daemon_mailbox_identity_adopt (
+    WyreboxMailboxIdentityMinter *minter,
+    WyreboxDaemonDeliveryMaterialization *materialization,
+    WyreboxJournalWriter *writer,
+    const gchar *journal_root_dir,
+    guint *out_adopted,
+    GError **error);
 
 G_END_DECLS
 /* *INDENT-ON* */
