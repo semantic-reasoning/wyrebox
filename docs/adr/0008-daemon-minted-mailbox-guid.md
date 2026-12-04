@@ -72,20 +72,31 @@ that the storage ID is the only UUIDv7 that `wyreboxd` generates.
    Lock order is the delivery materialization lock
    (`WyreboxDaemonDeliveryMaterialization.lock`), then the APPEND service's
    DuckDB `connection_mutex` where that path holds it, then the mint mutex,
-   then the journal append lock. Nothing takes either of the first two while
-   holding the mint mutex, and the guarded callback does not read the durable
-   end.
+   then the journal append lock. Derived-view refresh takes the
+   materialization lock, opens its DuckDB transaction, and then takes the mint
+   mutex and the append lock. Nothing takes either of the first two, or a
+   DuckDB transaction, while holding the mint mutex, and the guarded callback
+   does not read the durable end. The derived-view materializer mints through
+   an injected identity hook; only a caller whose operations are serialized
+   with catch-up replay may install it, because the hook's row is written on
+   the materializer's own connection while catch-up writes the same table.
 
 5. **Minting happens only on write paths and at startup.** Mint points are
    delivery (the shared pipe and LMTP ingestion path), APPEND to a destination
    that has no identity (an account's never-materialized INBOX, or a mailbox
    that predates adoption), derived-view refresh, startup adoption, and a
    future CREATE.
-   Derived-view minting is tied to the single `derived_views` insert site in the
-   derived-view materializer, which both the Wirelog view refresh and the
-   fact-mutation view materialization reach. The delivery and APPEND key uses
-   the same INBOX resolution helper as delivery materialization, so the minted
-   key always matches the materialized `mailbox_id`. COPY and MOVE never mint
+   Derived-view minting is tied to the single `derived_views` insert site in
+   the derived-view materializer, through its identity hook (item 4).
+   `wyreboxd` installs the hook only on the Wirelog views' materializer, whose
+   refresh runs under the materialization lock. The fact-mutation view
+   materialization runs on a dispatcher thread without that lock, so its
+   materializer stays unhooked and does not mint. A view row it writes first
+   gets its identity at the next Wirelog refresh of that view, if it is also a
+   configured Wirelog view, or at startup adoption; `wyreboxd` does not
+   configure this path today (issue #412). The delivery and APPEND key uses the
+   same INBOX resolution helper as delivery materialization, so the minted key
+   always matches the materialized `mailbox_id`. COPY and MOVE never mint
    because their destination must already exist. LIST, SELECT, and STATUS never
    mint, and the delivery materializer never mints, so replay stays
    deterministic.
@@ -122,26 +133,32 @@ that the storage ID is the only UUIDv7 that `wyreboxd` generates.
    replay and catch-up, adoption, then another catch-up pass that applies the
    adopted identities, then the socket opens; if that pass fails, startup
    fails. Derived-view refresh mints and applies identities for new views
-   before it inserts their `derived_views` rows. Every derived-view
-   materializer operation that writes a `derived_views` row first ensures the
-   view's identity and writes its `mailbox_identities` row in the same DuckDB
-   transaction as the `derived_views` row, at the journal offset and sequence
-   of the key's first identity record, exactly as catch-up replay would write
-   it; an existing view without a row gets one the same way. A refresh that
-   rolls back after minting leaves an orphan identity record, which a later
-   catch-up applies. A view whose catalog row holds another GUID than the
-   journal is corruption and fails with `G_IO_ERROR_INVALID_DATA`. A mailbox
-   row without an identity row is therefore a transient state: the read path
-   writes nothing and reports a temporary failure rather than a substitute
-   GUID, and the materializer's own catch-up and retry apply the identity.
+   before it inserts their `derived_views` rows. When `wyreboxd` installs the
+   identity hook (item 5), every derived-view materializer operation that
+   writes a `derived_views` row first ensures the view's identity and writes
+   its `mailbox_identities` row in the same DuckDB transaction as the
+   `derived_views` row, at the journal offset and sequence of the key's first
+   identity record, exactly as catch-up replay would write it; an existing view
+   without a row gets one the same way. A refresh that rolls back after minting
+   leaves an orphan identity record, which a later catch-up applies. A view
+   whose catalog row holds a GUID different from the journal's is corruption
+   and fails with `G_IO_ERROR_INVALID_DATA`. A mailbox row without an identity
+   row is therefore a transient state: the read path writes nothing and reports
+   a temporary failure rather than a substitute GUID, and the materializer's
+   own catch-up and retry apply the identity once its record exists. A view row
+   written by the unhooked fact-mutation path (item 5) has no record until the
+   next Wirelog refresh of that view or startup adoption (issue #412).
 
 10. **Automatic startup adoption.** After the first catch-up `wyreboxd`
     appends an identity for every key without one: existing `mailboxes` and
     `derived_views` rows, INBOXes of accounts named by `MessageDelivered`
     version 3 or later records, and the `mailbox_id` of `MessageAppended`
-    records. Records without an account can only precede the checkpoint,
-    because catch-up already refuses them after it, and their INBOX rows
-    already exist. Adoption is logged and appends nothing on later restarts.
+    records. The first catch-up's refresh already gives configured views
+    their identities, so adoption covers views it did not refresh: views no
+    longer configured and views of held accounts. Records without an account
+    can only precede the checkpoint, because catch-up already refuses them
+    after it, and their INBOX rows already exist. Adoption is logged and
+    appends nothing on later restarts.
     Unlike `--initialize-storage`, adoption is automatic: it never creates an
     empty installation, and the plugin cannot serve a mailbox without an
     identity.
