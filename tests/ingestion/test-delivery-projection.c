@@ -3,6 +3,7 @@
 #include "wyrebox-journal-reader.h"
 #include "wyrebox-journal-writer.h"
 #include "wyrebox-local-object-store.h"
+#include "wyrebox-mailbox-identity-assigned-payload.h"
 #include "wyrebox-message-delivered-payload.h"
 
 #include <gio/gio.h>
@@ -966,6 +967,135 @@ test_replay_records_skips_object_checks (void)
     remove_tree (journal_root);
 }
 
+#define IDENTITY_GUID "01890a5d-ac96-774b-bcce-b302099a8057"
+
+/* Writes one MailboxIdentityAssigned record with @payload or valid bytes. */
+static void
+write_identity_journal (const char *journal_root, GBytes *payload)
+{
+    g_autoptr (GError) error = NULL;
+    g_autoptr (WyreboxJournalWriter) writer = NULL;
+    g_autoptr (GBytes) bytes = NULL;
+    WyreboxMailboxIdentityAssignedPayload identity = {
+        .account_id = (char *)"account-a",
+        .namespace_kind = WYREBOX_MAILBOX_IDENTITY_NAMESPACE_DERIVED_VIEW,
+        .namespace_id = (char *)"view-projects",
+        .mailbox_guid = (char *)IDENTITY_GUID,
+    };
+    guint64 offset = 0;
+    guint64 sequence = 0;
+
+    if (payload == NULL) {
+        bytes = wyrebox_mailbox_identity_assigned_payload_encode (&identity,
+                &error);
+        g_assert_no_error (error);
+        payload = bytes;
+    }
+
+    writer = wyrebox_journal_writer_new (journal_root, &error);
+    g_assert_no_error (error);
+    g_assert_true (wyrebox_journal_writer_append (writer,
+        WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED, payload, &offset,
+        &sequence, &error));
+    g_assert_no_error (error);
+}
+
+static gboolean
+replay_identity_journal (const char *journal_root, gboolean with_mutations,
+    WyreboxDeliveryProjectionList *list, GError **error)
+{
+    g_autofree char *object_root =
+        g_dir_make_tmp ("wyrebox-delivery-projection-objects-XXXXXX", NULL);
+    g_autoptr (WyreboxLocalObjectStore) store = NULL;
+    g_autoptr (WyreboxJournalReader) reader = NULL;
+    g_autoptr (WyreboxDeliveryProjection) projection = NULL;
+    g_autoptr (GError) setup_error = NULL;
+    gboolean ok = FALSE;
+
+    store = wyrebox_local_object_store_new (object_root, &setup_error);
+    g_assert_no_error (setup_error);
+    reader = wyrebox_journal_reader_new (journal_root, &setup_error);
+    g_assert_no_error (setup_error);
+    projection = wyrebox_delivery_projection_new (reader, store);
+
+    ok = with_mutations ?
+        wyrebox_delivery_projection_replay_records_with_mutations (projection,
+            list, error) :
+        wyrebox_delivery_projection_replay_records (projection, list, error);
+    remove_tree (object_root);
+    return ok;
+}
+
+static void
+test_replay_with_mutations_projects_mailbox_identity (void)
+{
+    g_autofree char *journal_root =
+        g_dir_make_tmp ("wyrebox-delivery-projection-journal-XXXXXX", NULL);
+    g_autoptr (GError) error = NULL;
+    g_auto (WyreboxDeliveryProjectionList) list = { 0 };
+    const WyreboxDeliveryProjectionRecord *record = NULL;
+
+    write_identity_journal (journal_root, NULL);
+    g_assert_true (replay_identity_journal (journal_root, TRUE, &list,
+        &error));
+    g_assert_no_error (error);
+    g_assert_cmpuint (list.records->len, ==, 1);
+
+    record = g_ptr_array_index (list.records, 0);
+    g_assert_cmpuint (record->journal_offset, ==, 0);
+    g_assert_cmpuint (record->journal_sequence, ==, 1);
+    g_assert_cmpstr (record->account_identity, ==, "account-a");
+    g_assert_null (record->object_key);
+    g_assert_false (wyrebox_delivery_projection_record_is_delivery (record));
+    g_assert_nonnull (record->mailbox_identity);
+    g_assert_cmpstr (record->mailbox_identity->account_id, ==, "account-a");
+    g_assert_cmpint (record->mailbox_identity->namespace_kind, ==,
+        WYREBOX_MAILBOX_IDENTITY_NAMESPACE_DERIVED_VIEW);
+    g_assert_cmpstr (record->mailbox_identity->namespace_id, ==,
+        "view-projects");
+    g_assert_cmpstr (record->mailbox_identity->mailbox_guid, ==,
+        IDENTITY_GUID);
+
+    remove_tree (journal_root);
+}
+
+static void
+test_replay_records_skips_mailbox_identity (void)
+{
+    g_autofree char *journal_root =
+        g_dir_make_tmp ("wyrebox-delivery-projection-journal-XXXXXX", NULL);
+    g_autoptr (GError) error = NULL;
+    g_auto (WyreboxDeliveryProjectionList) list = { 0 };
+
+    write_identity_journal (journal_root, NULL);
+    g_assert_true (replay_identity_journal (journal_root, FALSE, &list,
+        &error));
+    g_assert_no_error (error);
+    g_assert_cmpuint (list.records->len, ==, 0);
+
+    remove_tree (journal_root);
+}
+
+static void
+test_replay_with_mutations_rejects_bad_identity_payload (void)
+{
+    g_autofree char *journal_root =
+        g_dir_make_tmp ("wyrebox-delivery-projection-journal-XXXXXX", NULL);
+    g_autoptr (GError) error = NULL;
+    g_autoptr (GBytes) garbage = g_bytes_new_static ("garbage", 7);
+    g_auto (WyreboxDeliveryProjectionList) list = { 0 };
+
+    write_identity_journal (journal_root, garbage);
+    g_assert_false (replay_identity_journal (journal_root, TRUE, &list,
+        &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+    g_assert_nonnull (strstr (error->message, "MailboxIdentityAssigned"));
+    g_assert_nonnull (strstr (error->message, "sequence 1"));
+    g_assert_null (list.records);
+
+    remove_tree (journal_root);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -1005,6 +1135,15 @@ main (int argc, char **argv)
     g_test_add_func ("/ingestion/delivery-projection/"
         "replay-records-skips-object-checks",
         test_replay_records_skips_object_checks);
+    g_test_add_func ("/ingestion/delivery-projection/"
+        "with-mutations-projects-mailbox-identity",
+        test_replay_with_mutations_projects_mailbox_identity);
+    g_test_add_func ("/ingestion/delivery-projection/"
+        "replay-records-skips-mailbox-identity",
+        test_replay_records_skips_mailbox_identity);
+    g_test_add_func ("/ingestion/delivery-projection/"
+        "with-mutations-rejects-bad-identity-payload",
+        test_replay_with_mutations_rejects_bad_identity_payload);
 
     return g_test_run ();
 }

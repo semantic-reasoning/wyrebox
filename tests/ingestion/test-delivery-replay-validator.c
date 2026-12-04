@@ -427,6 +427,11 @@ test_non_message_delivered_records_are_skipped (void)
     g_assert_no_error (error);
     g_assert_cmpuint (offset, ==, 0);
     g_assert_cmpuint (sequence, ==, 1);
+    g_assert_true (wyrebox_journal_writer_append (writer,
+        WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED,
+        payload, &offset, &sequence, &error));
+    g_assert_no_error (error);
+    g_assert_cmpuint (sequence, ==, 2);
 
     reader = wyrebox_journal_reader_new (journal_root, &error);
     g_assert_no_error (error);

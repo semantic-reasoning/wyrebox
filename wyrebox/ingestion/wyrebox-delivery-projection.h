@@ -6,6 +6,7 @@
 #include "wyrebox-flag-changed-payload.h"
 #include "wyrebox-journal-reader.h"
 #include "wyrebox-local-object-store.h"
+#include "wyrebox-mailbox-identity-assigned-payload.h"
 #include "wyrebox-memberships-copied-payload.h"
 #include "wyrebox-memberships-expunged-payload.h"
 #include "wyrebox-message-appended-payload.h"
@@ -28,8 +29,8 @@ typedef struct
   /*
    * Journal location of the MessageDelivered, FlagChanged, FactInserted,
    * FactRetracted, FactsExtracted, DerivedViewMembershipChanged,
-   * MembershipsExpunged, MembershipsCopied, MembershipsMoved, or
-   * MessageAppended record.
+   * MembershipsExpunged, MembershipsCopied, MembershipsMoved,
+   * MessageAppended, or MailboxIdentityAssigned record.
    */
   guint64 journal_offset;
   guint64 journal_sequence;
@@ -146,6 +147,16 @@ typedef struct
    * wyrebox_delivery_projection_record_clear().
    */
   WyreboxMessageAppendedPayload *message_appended;
+
+  /*
+   * Decoded payload when the entry is a MailboxIdentityAssigned record, or
+   * NULL otherwise. It has no object key or delivery metadata;
+   * @account_identity is its payload's account.
+   *
+   * Ownership: owned by this record and cleared by
+   * wyrebox_delivery_projection_record_clear().
+   */
+  WyreboxMailboxIdentityAssignedPayload *mailbox_identity;
 } WyreboxDeliveryProjectionRecord;
 
 /*
@@ -222,10 +233,11 @@ gboolean wyrebox_delivery_projection_replay_records (
  * @facts_extracted is set, and DerivedViewMembershipChanged records as entries
  * whose @membership_change is set, MembershipsExpunged records as entries
  * whose @memberships_expunged is set, and MembershipsCopied/MembershipsMoved
- * records as entries whose @memberships_copied is set, and MessageAppended
- * records as entries whose @message_appended is set. A payload that fails to
- * decode, or a fact payload whose mutation does not match its event type,
- * fails the replay with G_IO_ERROR_INVALID_DATA.
+ * records as entries whose @memberships_copied is set, MessageAppended
+ * records as entries whose @message_appended is set, and
+ * MailboxIdentityAssigned records as entries whose @mailbox_identity is set.
+ * A payload that fails to decode, or a fact payload whose mutation does not
+ * match its event type, fails the replay with G_IO_ERROR_INVALID_DATA.
  */
 gboolean wyrebox_delivery_projection_replay_records_with_mutations (
     WyreboxDeliveryProjection *self,
@@ -235,7 +247,8 @@ gboolean wyrebox_delivery_projection_replay_records_with_mutations (
 /*
  * Returns TRUE when @record projects a MessageDelivered record, which has a
  * raw object, rather than a flag change, fact mutation, fact extraction,
- * derived view membership change, membership move, or MessageAppended record.
+ * derived view membership change, membership move, MessageAppended, or
+ * MailboxIdentityAssigned record.
  */
 gboolean wyrebox_delivery_projection_record_is_delivery (
     const WyreboxDeliveryProjectionRecord *record);
