@@ -19,6 +19,7 @@
 #include "wyrebox-journal-reader.h"
 #include "wyrebox-journal-writer.h"
 #include "wyrebox-local-object-store.h"
+#include "wyrebox-mailbox-identity-assigned-payload.h"
 #include "wyrebox-test-daemon.h"
 
 #include <signal.h>
@@ -1901,6 +1902,126 @@ test_wyreboxd_catches_up_journal_on_startup (void)
     stop_daemon (subprocess);
 }
 
+/* Appends a MailboxIdentityAssigned record while wyreboxd is not running. */
+static void
+journal_identity_offline (const DaemonRoot *daemon_root,
+    const char *account_id, const char *namespace_id, const char *guid)
+{
+    WyreboxMailboxIdentityAssignedPayload payload = {
+        .account_id = (char *)account_id,
+        .namespace_kind = WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX,
+        .namespace_id = (char *)namespace_id,
+        .mailbox_guid = (char *)guid,
+    };
+    g_autoptr (WyreboxJournalWriter) writer = NULL;
+    g_autoptr (GBytes) bytes = NULL;
+    g_autoptr (GError) error = NULL;
+    guint64 offset = 0;
+    guint64 sequence = 0;
+
+    bytes = wyrebox_mailbox_identity_assigned_payload_encode (&payload,
+            &error);
+    g_assert_no_error (error);
+    writer = wyrebox_journal_writer_new (daemon_root->journal_dir, &error);
+    g_assert_no_error (error);
+    g_assert_true (wyrebox_journal_writer_append (writer,
+        WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED, bytes, &offset,
+        &sequence, &error));
+    g_assert_no_error (error);
+}
+
+/*
+ * Lists the journal's MailboxIdentityAssigned records as
+ * "<account>|<namespace id>|<guid>", joined by ";".
+ */
+static char *
+journal_identities (const DaemonRoot *daemon_root)
+{
+    g_autoptr (WyreboxJournalReader) reader = NULL;
+    g_autoptr (GError) error = NULL;
+    g_autoptr (GString) identities = g_string_new (NULL);
+
+    reader = wyrebox_journal_reader_new (daemon_root->journal_dir, &error);
+    g_assert_no_error (error);
+    for (;;) {
+        g_auto (WyreboxJournalRecord) record = { 0 };
+        g_auto (WyreboxMailboxIdentityAssignedPayload) payload = { 0 };
+        gboolean eof = FALSE;
+
+        if (!wyrebox_journal_reader_read_next (reader, &record, &eof,
+            &error)) {
+            g_assert_no_error (error);
+            g_assert_true (eof);
+            return g_string_free (g_steal_pointer (&identities), FALSE);
+        }
+        if (record.event_type !=
+            WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED)
+            continue;
+        g_assert_true (wyrebox_mailbox_identity_assigned_payload_decode (
+                record.payload, &payload, &error));
+        g_assert_no_error (error);
+        g_assert_cmpint (payload.namespace_kind, ==,
+            WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX);
+        if (identities->len > 0)
+            g_string_append_c (identities, ';');
+        g_string_append_printf (identities, "%s|%s|%s", payload.account_id,
+            payload.namespace_id, payload.mailbox_guid);
+    }
+}
+
+static char *
+catalog_identities (const DaemonRoot *daemon_root)
+{
+    return query_catalog_string (daemon_root->catalog_path,
+               "SELECT COALESCE(string_agg(account_id || '|' || namespace_id "
+               "|| '|' || mailbox_guid, ';' ORDER BY account_id, "
+               "namespace_id), '') FROM mailbox_identities "
+               "WHERE namespace_kind = 'mailbox';");
+}
+
+static void
+test_wyreboxd_live_delivery_mints_inbox_identity_once (void)
+{
+    g_auto (DaemonRoot) daemon_root = { 0 };
+    g_autoptr (GSubprocess) subprocess = NULL;
+    g_autofree char *identities = NULL;
+    g_autofree char *materialized = NULL;
+    g_auto (GStrv) fields = NULL;
+
+    daemon_root_init (&daemon_root);
+    subprocess = start_daemon (&daemon_root);
+    deliver (&daemon_root, "delivery-1");
+    deliver (&daemon_root, "delivery-2");
+    assert_inbox_state (&daemon_root, 3, 2);
+    stop_daemon (subprocess);
+
+    identities = journal_identities (&daemon_root);
+    fields = g_strsplit (identities, "|", -1);
+    g_assert_cmpuint (g_strv_length (fields), ==, 3);
+    g_assert_cmpstr (fields[0], ==, "account-1");
+    g_assert_cmpstr (fields[1], ==, "inbox:account-1");
+    /* The daemon mints with libchronoid. */
+    g_assert_true (wyrebox_mailbox_guid_text_is_valid (fields[2]));
+
+    materialized = catalog_identities (&daemon_root);
+    g_assert_cmpstr (materialized, ==, identities);
+}
+
+static void
+test_wyreboxd_exits_dataerr_on_mailbox_guid_clash (void)
+{
+    g_auto (DaemonRoot) daemon_root = { 0 };
+
+    daemon_root_init (&daemon_root);
+    journal_identity_offline (&daemon_root, "account-1", "inbox:account-1",
+        "01890a5d-ac96-774b-bcce-b302099a8057");
+    journal_identity_offline (&daemon_root, "account-2", "inbox:account-2",
+        "01890a5d-ac96-774b-bcce-b302099a8057");
+
+    assert_daemon_startup_fails (&daemon_root, EX_DATAERR,
+        "mailbox identity registry");
+}
+
 static void
 test_wyreboxd_fetches_message_bytes (void)
 {
@@ -2691,6 +2812,11 @@ main (int argc, char **argv)
         test_wyreboxd_materializes_delivery_before_receipt);
     g_test_add_func ("/daemon-api/wyreboxd/catches-up-journal-on-startup",
         test_wyreboxd_catches_up_journal_on_startup);
+    g_test_add_func ("/daemon-api/wyreboxd/"
+        "live-delivery-mints-inbox-identity-once",
+        test_wyreboxd_live_delivery_mints_inbox_identity_once);
+    g_test_add_func ("/daemon-api/wyreboxd/exits-dataerr-on-mailbox-guid-clash",
+        test_wyreboxd_exits_dataerr_on_mailbox_guid_clash);
     g_test_add_func ("/daemon-api/wyreboxd/fetches-message-bytes",
         test_wyreboxd_fetches_message_bytes);
     g_test_add_func ("/daemon-api/wyreboxd/searches-messages",

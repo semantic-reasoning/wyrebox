@@ -388,6 +388,12 @@ mailbox_identity_minter_test = executable(
   dependencies: [wyrebox_dep],
 )
 
+mailbox_identity_minting_test = executable(
+  'test-daemon-mailbox-identity-minting',
+  'test-daemon-mailbox-identity-minting.c',
+  dependencies: [wyrebox_dep],
+)
+
 daemon_fact_extraction_test = executable(
   'test-daemon-fact-extraction',
   'test-daemon-fact-extraction.c',
@@ -652,6 +658,14 @@ test(
 test(
   'mailbox identity minter',
   mailbox_identity_minter_test,
+)
+test(
+  'daemon mailbox identity minting',
+  mailbox_identity_minting_test,
+  env: {
+    'WYREBOX_EML_FIXTURE_DIR': meson.project_source_root() / 'tests'
+    / 'object-store' / 'fixtures',
+  },
 )
 test(
   'daemon fact extraction',

@@ -488,6 +488,16 @@ test_rejects_invalid_keys (Fixture *fixture, gconstpointer user_data)
         "account-1", (WyreboxMailboxIdentityNamespaceKind)0,
         "inbox:account-1", NULL, NULL, &error));
     g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_clear_error (&error);
+    g_assert_false (wyrebox_mailbox_identity_minter_ensure (minter,
+        "account-\xff", WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX,
+        "inbox:account-1", NULL, NULL, &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_clear_error (&error);
+    g_assert_false (wyrebox_mailbox_identity_minter_ensure (minter,
+        "account-1", WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX,
+        "inbox:\xc3", NULL, NULL, &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
 
     g_assert_cmpint (generator.counter, ==, 0);
     g_assert_cmpuint (count_identity_records (fixture), ==, 0);

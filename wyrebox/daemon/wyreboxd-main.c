@@ -17,6 +17,7 @@
 #include "wyrebox-daemon-memberships-expunge-journal.h"
 #include "wyrebox-daemon-mail-event-stream-service.h"
 #include "wyrebox-daemon-mailbox-catalog-duckdb.h"
+#include "wyrebox-daemon-mailbox-identity-adoption.h"
 #include "wyrebox-daemon-message-fetch-service.h"
 #include "wyrebox-daemon-message-search-duckdb.h"
 #include "wyrebox-daemon-peer-account-authorizer.h"
@@ -27,6 +28,9 @@
 #include "wyrebox-eml-ingestor.h"
 #include "wyrebox-journal-writer.h"
 #include "wyrebox-local-object-store.h"
+#include "wyrebox-mailbox-identity-minter.h"
+
+#include <chronoid/uuidv7.h>
 
 #include <gio/gio.h>
 #include <glib.h>
@@ -266,6 +270,26 @@ load_wirelog_views (WyreboxDaemonConfig *config,
 }
 
 /*
+ * The mailbox GUID generator of the identity minter (ADR 0008). Only
+ * wyreboxd wires libchronoid into the minter.
+ */
+static gchar *
+generate_mailbox_guid (gpointer user_data, GError **error)
+{
+    chronoid_uuidv7_t id = { 0 };
+    char text[CHRONOID_UUIDV7_STRING_LEN + 1] = { 0 };
+
+    if (chronoid_uuidv7_new (&id) != CHRONOID_UUIDV7_OK) {
+        g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+            "failed to generate mailbox GUID: no random source available");
+        return NULL;
+    }
+
+    chronoid_uuidv7_format (&id, text);
+    return g_strdup (text);
+}
+
+/*
  * Every account is extracted and refreshed by the first pass, which also
  * covers messages delivered before extraction was configured, rule changes,
  * and refreshes interrupted by a restart.
@@ -348,6 +372,7 @@ run_daemon (int argc, char **argv)
     g_autoptr (WyreboxLocalObjectStore) object_store = NULL;
     g_autoptr (WyreboxJournalWriter) journal_writer = NULL;
     g_autoptr (WyreboxDaemonDeliveryMaterialization) materialization = NULL;
+    g_autoptr (WyreboxMailboxIdentityMinter) identity_minter = NULL;
     g_autoptr (WyreboxEmlIngestor) ingestor = NULL;
     g_autoptr (WyreboxDaemonDeliveryIngestionService) delivery_service = NULL;
     g_autoptr (WyreboxDaemonDuckDBQueryTemplateService) query_template_service =
@@ -503,6 +528,18 @@ run_daemon (int argc, char **argv)
         return EX_OSERR;
     }
 
+    /*
+     * Rebuilt from the journal before anything can append, so it sees every
+     * durable identity (ADR 0008).
+     */
+    identity_minter = wyrebox_mailbox_identity_minter_new (journal_root_dir,
+            journal_writer, generate_mailbox_guid, NULL, NULL, &error);
+    if (identity_minter == NULL) {
+        g_printerr ("wyreboxd: mailbox identity registry: %s\n",
+            error->message);
+        return wyrebox_daemon_exit_code_for_startup_error (error);
+    }
+
     if (wirelog_views != NULL && !attach_wirelog_views (wirelog_views,
         extraction_rules, materialization, catalog_path, object_store,
         journal_writer, &error)) {
@@ -570,6 +607,8 @@ run_daemon (int argc, char **argv)
 
     ingestor = wyrebox_eml_ingestor_new_with_journal (object_store,
             journal_writer);
+    wyrebox_daemon_mailbox_identity_install_delivery_minting (ingestor,
+        identity_minter, materialization);
     delivery_service =
         wyrebox_daemon_delivery_ingestion_service_new_with_ingestor (ingestor);
     wyrebox_daemon_delivery_ingestion_service_set_post_ingest_hook
