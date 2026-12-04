@@ -56,6 +56,47 @@ WyreboxDerivedViewMaterializer *wyrebox_derived_view_materializer_new_duckdb (
     GError **error);
 
 /*
+ * Supplies the mailbox identity of a derived view (ADR 0008): its GUID and
+ * the start offset and sequence of its MailboxIdentityAssigned record, which
+ * must already be durable. wyreboxd mints the identity here when its minter
+ * lacks the key. Called inside the materializer's DuckDB transaction, before
+ * the view's derived_views row is written. A failure aborts the operation
+ * with the function's error and rolls the transaction back.
+ *
+ * @out_guid: (out) (transfer full): the lowercase UUIDv7 GUID.
+ */
+typedef gboolean (*WyreboxDerivedViewIdentityFunc) (const gchar *account_id,
+    const gchar *view_id,
+    gpointer user_data,
+    gchar **out_guid,
+    guint64 *out_journal_offset,
+    guint64 *out_journal_sequence,
+    GError **error);
+
+/*
+ * Installs @func, which every operation that writes a derived_views row
+ * calls first. The view's mailbox_identities row is then written in the same
+ * transaction at the reported journal position, as catch-up replay would
+ * write it, unless the view already has a row with the same GUID. A row with
+ * another GUID fails with G_IO_ERROR_INVALID_DATA, as does a GUID that is
+ * bound to another mailbox; an invalid GUID or a zero sequence from @func
+ * fails with G_IO_ERROR_FAILED. Without a function no identity row is
+ * written.
+ *
+ * @func: (nullable): the identity function, or NULL to remove it.
+ * @user_data: (closure func): data for @func; owned by @self when @destroy
+ *   is set.
+ * @destroy: (nullable): frees @user_data when the function is replaced or
+ *   @self is finalized. Installing the same @user_data again with a @destroy
+ *   frees it; pass a new reference instead.
+ */
+void wyrebox_derived_view_materializer_set_identity_func (
+    WyreboxDerivedViewMaterializer *self,
+    WyreboxDerivedViewIdentityFunc func,
+    gpointer user_data,
+    GDestroyNotify destroy);
+
+/*
  * A message is a view member only while mailbox_memberships has at least one
  * visible row for the same account and message. Apply skips an ineligible
  * message and does not assign it a virtual UID. Refresh hides an existing
