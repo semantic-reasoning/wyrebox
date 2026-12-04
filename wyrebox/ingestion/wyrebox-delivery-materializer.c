@@ -1,6 +1,7 @@
 #include "wyrebox-delivery-materializer.h"
 #include "wyrebox-daemon-user-keyword.h"
 #include "wyrebox-duckdb-shared.h"
+#include "wyrebox-mailbox-identity-row.h"
 #include "wyrebox-rfc5322-date.h"
 
 #include <duckdb.h>
@@ -2451,62 +2452,6 @@ wyrebox_delivery_materializer_apply_facts_extracted (WyreboxDeliveryMaterializer
     return TRUE;
 }
 
-static gboolean
-materializer_insert_mailbox_identity (WyreboxDeliveryMaterializer *self,
-    const WyreboxMailboxIdentityAssignedPayload *payload,
-    const gchar *namespace_kind, guint64 journal_offset,
-    guint64 journal_sequence, GError **error)
-{
-    g_auto (duckdb_prepared_statement) statement = NULL;
-    guint64 existing = 0;
-    guint64 bound = 0;
-
-    if (!materializer_prepare (self,
-        "SELECT count(*) FROM mailbox_identities "
-        "WHERE account_id = ? AND namespace_kind = ? AND namespace_id = ?;",
-        &statement, error) ||
-        !bind_varchar (statement, 1, payload->account_id, error) ||
-        !bind_varchar (statement, 2, namespace_kind, error) ||
-        !bind_varchar (statement, 3, payload->namespace_id, error) ||
-        !materializer_count_prepared (statement, &existing, error))
-        return FALSE;
-
-    if (existing != 0)
-        return TRUE;
-
-    duckdb_destroy_prepare (&statement);
-    if (!materializer_prepare (self,
-        "SELECT count(*) FROM mailbox_identities WHERE mailbox_guid = ?;",
-        &statement, error) ||
-        !bind_varchar (statement, 1, payload->mailbox_guid, error) ||
-        !materializer_count_prepared (statement, &bound, error))
-        return FALSE;
-
-    if (bound != 0) {
-        g_set_error (error,
-            G_IO_ERROR,
-            G_IO_ERROR_INVALID_DATA,
-            "mailbox GUID %s at sequence %" G_GUINT64_FORMAT
-            " is already bound to another mailbox", payload->mailbox_guid,
-            journal_sequence);
-        return FALSE;
-    }
-
-    duckdb_destroy_prepare (&statement);
-    return materializer_prepare (self,
-               "INSERT INTO mailbox_identities ("
-               "account_id, namespace_kind, namespace_id, mailbox_guid, "
-               "journal_offset, journal_sequence) VALUES (?, ?, ?, ?, ?, ?);",
-               &statement, error)
-           && bind_varchar (statement, 1, payload->account_id, error)
-           && bind_varchar (statement, 2, namespace_kind, error)
-           && bind_varchar (statement, 3, payload->namespace_id, error)
-           && bind_varchar (statement, 4, payload->mailbox_guid, error)
-           && bind_uint64 (statement, 5, journal_offset, error)
-           && bind_uint64 (statement, 6, journal_sequence, error)
-           && materializer_execute_prepared (statement, error);
-}
-
 gboolean
 wyrebox_delivery_materializer_apply_mailbox_identity_assigned (
     WyreboxDeliveryMaterializer *self,
@@ -2540,7 +2485,7 @@ wyrebox_delivery_materializer_apply_mailbox_identity_assigned (
     if (!materializer_query (self, "BEGIN TRANSACTION;", error))
         return FALSE;
 
-    if (!materializer_insert_mailbox_identity (self, payload, namespace_kind,
+    if (!wyrebox_mailbox_identity_row_insert (self->connection, payload,
         journal_offset, journal_sequence, error) ||
         (advance_checkpoint && !materializer_save_checkpoint (self,
         journal_offset, journal_sequence, error)) ||
