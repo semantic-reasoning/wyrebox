@@ -118,7 +118,39 @@ def check_adr() -> None:
                            r"orphan identity record, which a later catch-up "
                            r"applies")
     assert_section_matches(sections, decision,
-                           r"another GUID than the journal is corruption")
+                           r"a GUID different from the journal's is "
+                           r"corruption")
+    assert_section_matches(sections, decision,
+                           r"When `wyreboxd` installs the identity hook "
+                           r"\(item 5\), every derived-view materializer "
+                           r"operation")
+    assert_section_matches(sections, decision,
+                           r"Derived-view refresh takes the materialization "
+                           r"lock, opens its DuckDB transaction, and then "
+                           r"takes the mint mutex and the append lock")
+    assert_section_matches(sections, decision,
+                           r"only a caller whose operations are serialized "
+                           r"with catch-up replay may install it")
+    assert_section_matches(sections, decision,
+                           r"fact-mutation view materialization runs on a "
+                           r"dispatcher thread without that lock, so its "
+                           r"materializer stays unhooked")
+    assert_section_matches(sections, decision, r"issue #412")
+    assert_section_matches(sections, decision,
+                           r"or a DuckDB transaction, while holding the mint "
+                           r"mutex")
+    assert_section_matches(sections, decision,
+                           r"if it is also a configured Wirelog view, or at "
+                           r"startup adoption; `wyreboxd` does not configure "
+                           r"this path today")
+    assert_section_matches(sections, decision,
+                           r"apply the identity once its record exists\. A "
+                           r"view row written by the unhooked fact-mutation "
+                           r"path \(item 5\) has no record until the next "
+                           r"Wirelog refresh of that view or startup adoption")
+    assert_section_matches(sections, decision,
+                           r"adoption covers views it did not refresh: views "
+                           r"no longer configured and views of held accounts")
     assert_section_matches(sections, decision,
                            r"same DuckDB transaction as the `derived_views` "
                            r"row, at the journal offset and sequence of the "
