@@ -105,6 +105,7 @@ wyrebox_sources = files(
   'daemon/wyrebox-daemon-storage.c',
   'daemon/wyrebox-daemon-socket-listener.c',
   'duckdb/wyrebox-duckdb-shared.c',
+  'duckdb/wyrebox-mailbox-identity-row.c',
   'postfix/wyrebox-postfix-lmtp-reply.c',
   'postfix/wyrebox-postfix-lmtp-session.c',
   'postfix/wyrebox-postfix-pipe-input.c',
