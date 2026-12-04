@@ -1,5 +1,6 @@
 #include "wyrebox-daemon-message-append-journal.h"
 
+#include "wyrebox-delivery-materializer.h"
 #include "wyrebox-duckdb-shared.h"
 #include "wyrebox-eml-metadata.h"
 #include "wyrebox-message-appended-payload.h"
@@ -327,8 +328,8 @@ check_append_destination (MessageAppendJournal *self,
     if (mailbox_count == 1)
         return check_materialized_mailbox (self, request, error);
 
-    expected_inbox_id = g_strdup_printf ("inbox:%s",
-            request->account_identity);
+    expected_inbox_id = wyrebox_delivery_materializer_inbox_fallback_id (
+        request->account_identity);
     if (g_strcmp0 (request->mailbox_id, expected_inbox_id) != 0 ||
         request->uid_validity != APPEND_MAILBOX_UIDVALIDITY) {
         g_set_error (error,

@@ -1,6 +1,7 @@
 #include "wyrebox-daemon-delivery-materialization.h"
 #include "wyrebox-daemon-mailbox-catalog-duckdb.h"
 #include "wyrebox-daemon-runtime.h"
+#include "wyrebox-delivery-materializer.h"
 #include "wyrebox-duckdb-shared.h"
 #include "wyrebox-eml-ingestor.h"
 #include "wyrebox-facts-extracted-payload.h"
@@ -1110,10 +1111,97 @@ test_extraction_failure_holds_account_until_retry (Fixture *fixture,
     wyrebox_daemon_delivery_materialization_stop (materialization);
 }
 
+static void
+test_resolve_inbox_id_falls_back_then_uses_row (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (WyreboxDaemonDeliveryMaterialization) materialization = NULL;
+    g_auto (WyreboxEmlIngestResult) first = { 0 };
+    g_autoptr (GError) error = NULL;
+    g_autofree gchar *fallback = NULL;
+    g_autofree gchar *before = NULL;
+    g_autofree gchar *after = NULL;
+    g_autofree gchar *seeded = NULL;
+
+    fallback = wyrebox_delivery_materializer_inbox_fallback_id ("account-1");
+    g_assert_cmpstr (fallback, ==, "inbox:account-1");
+
+    materialization = new_materialization (fixture, fixture->catalog_path);
+    g_assert_true (wyrebox_daemon_delivery_materialization_resolve_inbox_id (
+            materialization, "account-1", &before, &error));
+    g_assert_no_error (error);
+    g_assert_cmpstr (before, ==, "inbox:account-1");
+
+    ingest (fixture, "simple-crlf.eml", "delivery-1", "account-1", &first);
+    g_assert_true (wyrebox_daemon_delivery_materialization_catch_up (
+            materialization, &error));
+    g_assert_no_error (error);
+    g_assert_true (wyrebox_daemon_delivery_materialization_resolve_inbox_id (
+            materialization, "account-1", &after, &error));
+    g_assert_no_error (error);
+    g_assert_cmpstr (after, ==, "inbox:account-1");
+    g_assert_cmpuint (query_catalog_uint64 (fixture->catalog_path,
+        "SELECT COUNT(*) FROM mailboxes WHERE account_id = 'account-1' "
+        "AND imap_name = 'INBOX' AND mailbox_id = 'inbox:account-1';"),
+        ==, 1);
+
+    /* A seeded INBOX row with another id is what the helper returns. */
+    seed_unselectable_account_b_inbox (fixture);
+    g_assert_true (wyrebox_daemon_delivery_materialization_resolve_inbox_id (
+            materialization, "account-b", &seeded, &error));
+    g_assert_no_error (error);
+    g_assert_cmpstr (seeded, ==, "inbox-b");
+}
+
+static void
+test_list_mailboxes_returns_every_row (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (WyreboxDaemonDeliveryMaterialization) materialization = NULL;
+    g_auto (WyreboxEmlIngestResult) first = { 0 };
+    g_autoptr (GPtrArray) mailboxes = NULL;
+    g_autoptr (GError) error = NULL;
+    const WyreboxDeliveryMaterializerMailboxKey *key = NULL;
+
+    materialization = new_materialization (fixture, fixture->catalog_path);
+    g_assert_true (wyrebox_daemon_delivery_materialization_list_mailboxes (
+            materialization, &mailboxes, &error));
+    g_assert_no_error (error);
+    g_assert_cmpuint (mailboxes->len, ==, 0);
+    g_clear_pointer (&mailboxes, g_ptr_array_unref);
+
+    seed_unselectable_account_b_inbox (fixture);
+    ingest (fixture, "simple-crlf.eml", "delivery-1", "account-1", &first);
+    g_assert_true (wyrebox_daemon_delivery_materialization_catch_up (
+            materialization, &error));
+    g_assert_no_error (error);
+
+    g_assert_true (wyrebox_daemon_delivery_materialization_list_mailboxes (
+            materialization, &mailboxes, &error));
+    g_assert_no_error (error);
+    g_assert_cmpuint (mailboxes->len, ==, 2);
+    key = g_ptr_array_index (mailboxes, 0);
+    g_assert_cmpstr (key->account_id, ==, "account-1");
+    g_assert_cmpstr (key->mailbox_id, ==, "inbox:account-1");
+    key = g_ptr_array_index (mailboxes, 1);
+    g_assert_cmpstr (key->account_id, ==, "account-b");
+    g_assert_cmpstr (key->mailbox_id, ==, "inbox-b");
+}
+
 int
 main (int argc, char **argv)
 {
     g_test_init (&argc, &argv, NULL);
+
+    g_test_add ("/daemon/delivery-materialization/"
+        "resolve-inbox-id-falls-back-then-uses-row",
+        Fixture, NULL, (void (*)(Fixture *, gconstpointer)) fixture_set_up,
+        test_resolve_inbox_id_falls_back_then_uses_row,
+        (void (*)(Fixture *, gconstpointer)) fixture_tear_down);
+    g_test_add ("/daemon/delivery-materialization/list-mailboxes",
+        Fixture, NULL, (void (*)(Fixture *, gconstpointer)) fixture_set_up,
+        test_list_mailboxes_returns_every_row,
+        (void (*)(Fixture *, gconstpointer)) fixture_tear_down);
 
     g_test_add ("/daemon/delivery-materialization/"
         "refresh-materialized-and-queued-accounts",

@@ -878,13 +878,96 @@ wyrebox_delivery_materializer_new_duckdb (const gchar *path, GError **error)
     return g_steal_pointer (&self);
 }
 
-static gboolean
-materializer_resolve_inbox_id (WyreboxDeliveryMaterializer *self,
-    const gchar *account_id, gchar **out_mailbox_id, GError **error)
+gchar *
+wyrebox_delivery_materializer_inbox_fallback_id (const gchar *account_id)
+{
+    g_return_val_if_fail (account_id != NULL, NULL);
+
+    return g_strdup_printf ("inbox:%s", account_id);
+}
+
+void
+wyrebox_delivery_materializer_mailbox_key_free (
+    WyreboxDeliveryMaterializerMailboxKey *key)
+{
+    if (key == NULL)
+        return;
+
+    g_free (key->account_id);
+    g_free (key->mailbox_id);
+    g_free (key);
+}
+
+gboolean
+wyrebox_delivery_materializer_list_mailboxes (
+    WyreboxDeliveryMaterializer *self, GPtrArray **out_mailboxes,
+    GError **error)
+{
+    g_auto (duckdb_result) result = { 0 };
+    g_autoptr (GPtrArray) mailboxes = NULL;
+    idx_t rows = 0;
+
+    g_return_val_if_fail (WYREBOX_IS_DELIVERY_MATERIALIZER (self), FALSE);
+    g_return_val_if_fail (out_mailboxes != NULL, FALSE);
+    g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
+
+    if (duckdb_query (self->connection,
+        "SELECT account_id, mailbox_id FROM mailboxes "
+        "ORDER BY account_id, mailbox_id;", &result) != DuckDBSuccess) {
+        const char *detail = duckdb_result_error (&result);
+
+        g_set_error (error,
+            G_IO_ERROR,
+            G_IO_ERROR_FAILED,
+            "DuckDB delivery materializer mailbox listing failed: %s",
+            detail != NULL ? detail : "unknown DuckDB error");
+        return FALSE;
+    }
+
+    mailboxes = g_ptr_array_new_with_free_func ((GDestroyNotify)
+            wyrebox_delivery_materializer_mailbox_key_free);
+    rows = duckdb_row_count (&result);
+    for (idx_t row = 0; row < rows; row++) {
+        WyreboxDeliveryMaterializerMailboxKey *key = NULL;
+        char *account_id = duckdb_value_varchar (&result, 0, row);
+        char *mailbox_id = duckdb_value_varchar (&result, 1, row);
+
+        if (account_id == NULL || mailbox_id == NULL) {
+            duckdb_free (account_id);
+            duckdb_free (mailbox_id);
+            g_set_error (error,
+                G_IO_ERROR,
+                G_IO_ERROR_INVALID_DATA,
+                "mailbox row %" G_GUINT64_FORMAT " is malformed",
+                (guint64)row);
+            return FALSE;
+        }
+
+        key = g_new0 (WyreboxDeliveryMaterializerMailboxKey, 1);
+        key->account_id = g_strdup (account_id);
+        key->mailbox_id = g_strdup (mailbox_id);
+        duckdb_free (account_id);
+        duckdb_free (mailbox_id);
+        g_ptr_array_add (mailboxes, key);
+    }
+
+    *out_mailboxes = g_steal_pointer (&mailboxes);
+    return TRUE;
+}
+
+gboolean
+wyrebox_delivery_materializer_resolve_inbox_id (
+    WyreboxDeliveryMaterializer *self, const gchar *account_id,
+    gchar **out_mailbox_id, GError **error)
 {
     g_auto (duckdb_prepared_statement) statement = NULL;
     g_auto (duckdb_result) result = { 0 };
     char *value = NULL;
+
+    g_return_val_if_fail (WYREBOX_IS_DELIVERY_MATERIALIZER (self), FALSE);
+    g_return_val_if_fail (account_id != NULL, FALSE);
+    g_return_val_if_fail (out_mailbox_id != NULL, FALSE);
+    g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
 
     if (!materializer_prepare (self,
         "SELECT mailbox_id FROM mailboxes WHERE account_id = ? "
@@ -904,7 +987,8 @@ materializer_resolve_inbox_id (WyreboxDeliveryMaterializer *self,
     }
 
     if (duckdb_row_count (&result) == 0) {
-        *out_mailbox_id = g_strdup_printf ("inbox:%s", account_id);
+        *out_mailbox_id =
+            wyrebox_delivery_materializer_inbox_fallback_id (account_id);
         return TRUE;
     }
 
@@ -1017,7 +1101,8 @@ wyrebox_delivery_materializer_apply_to_inbox_full (WyreboxDeliveryMaterializer
     if (!materializer_query (self, "BEGIN TRANSACTION;", error))
         return FALSE;
 
-    if (!materializer_resolve_inbox_id (self, account_id, &mailbox_id, error) ||
+    if (!wyrebox_delivery_materializer_resolve_inbox_id (self, account_id,
+        &mailbox_id, error) ||
         !materializer_apply_in_transaction (self, account_id, mailbox_id,
         "INBOX", projection, advance_checkpoint, error)) {
         materializer_rollback_quietly (self);
@@ -1895,7 +1980,8 @@ materializer_ensure_append_destination (WyreboxDeliveryMaterializer *self,
         return FALSE;
 
     if (count != 1) {
-        inbox_id = g_strdup_printf ("inbox:%s", payload->account_id);
+        inbox_id = wyrebox_delivery_materializer_inbox_fallback_id (
+            payload->account_id);
         if (strcmp (payload->mailbox_id, inbox_id) != 0) {
             g_set_error (error,
                 G_IO_ERROR,

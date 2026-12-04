@@ -347,5 +347,61 @@ gboolean wyrebox_delivery_materializer_apply_message_appended (
     gboolean advance_checkpoint,
     GError **error);
 
+/*
+ * Returns the mailbox id an account's INBOX gets when it is first
+ * materialized, "inbox:<account>".
+ *
+ * Returns: (transfer full): the id.
+ */
+gchar *wyrebox_delivery_materializer_inbox_fallback_id (
+    const gchar *account_id);
+
+/*
+ * Resolves the mailbox id of @account_id's INBOX: the id of its existing
+ * INBOX row, or wyrebox_delivery_materializer_inbox_fallback_id() when the
+ * account has no INBOX row yet. Deliveries are materialized into this id, so
+ * identities minted for an INBOX use it as their namespace id.
+ *
+ * Fails with G_IO_ERROR_FAILED when the lookup fails and with
+ * G_IO_ERROR_INVALID_DATA when the INBOX row is malformed.
+ *
+ * @out_mailbox_id: (out) (transfer full): the resolved mailbox id.
+ */
+gboolean wyrebox_delivery_materializer_resolve_inbox_id (
+    WyreboxDeliveryMaterializer *self,
+    const gchar *account_id,
+    gchar **out_mailbox_id,
+    GError **error);
+
+/*
+ * An (account, mailbox id) pair of one `mailboxes` row.
+ */
+typedef struct
+{
+  gchar *account_id;
+  gchar *mailbox_id;
+} WyreboxDeliveryMaterializerMailboxKey;
+
+void wyrebox_delivery_materializer_mailbox_key_free (
+    WyreboxDeliveryMaterializerMailboxKey *key);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC (WyreboxDeliveryMaterializerMailboxKey,
+    wyrebox_delivery_materializer_mailbox_key_free)
+
+/*
+ * Lists every `mailboxes` row, ordered by account and mailbox id.
+ *
+ * Fails with G_IO_ERROR_FAILED when the query fails and with
+ * G_IO_ERROR_INVALID_DATA when a row is malformed.
+ *
+ * @out_mailboxes: (out) (transfer full) (element-type
+ *   WyreboxDeliveryMaterializerMailboxKey): the rows; the array frees its
+ *   elements.
+ */
+gboolean wyrebox_delivery_materializer_list_mailboxes (
+    WyreboxDeliveryMaterializer *self,
+    GPtrArray **out_mailboxes,
+    GError **error);
+
 G_END_DECLS
 /* *INDENT-ON* */
