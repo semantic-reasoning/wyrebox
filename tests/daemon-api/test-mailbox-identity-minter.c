@@ -106,27 +106,77 @@ new_minter (Fixture *fixture, Generator *generator, GError **error)
 }
 
 static void
-append_identity (Fixture *fixture, const gchar *account_id,
-    const gchar *namespace_id, const gchar *guid)
+append_identity_at (Fixture *fixture, const gchar *account_id,
+    WyreboxMailboxIdentityNamespaceKind namespace_kind,
+    const gchar *namespace_id, const gchar *guid, guint64 *out_offset,
+    guint64 *out_sequence)
 {
     WyreboxMailboxIdentityAssignedPayload payload = {
         .account_id = (char *)account_id,
-        .namespace_kind = WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX,
+        .namespace_kind = namespace_kind,
         .namespace_id = (char *)namespace_id,
         .mailbox_guid = (char *)guid,
     };
     g_autoptr (GBytes) bytes = NULL;
     g_autoptr (GError) error = NULL;
-    guint64 offset = 0;
-    guint64 sequence = 0;
 
     bytes = wyrebox_mailbox_identity_assigned_payload_encode (&payload,
             &error);
     g_assert_no_error (error);
     g_assert_true (wyrebox_journal_writer_append (fixture->writer,
-        WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED, bytes, &offset,
-        &sequence, &error));
+        WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED, bytes, out_offset,
+        out_sequence, &error));
     g_assert_no_error (error);
+}
+
+static void
+append_identity (Fixture *fixture, const gchar *account_id,
+    const gchar *namespace_id, const gchar *guid)
+{
+    guint64 offset = 0;
+    guint64 sequence = 0;
+
+    append_identity_at (fixture, account_id,
+        WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX, namespace_id, guid,
+        &offset, &sequence);
+}
+
+/* Finds the position of the first identity record of the given key. */
+static void
+find_identity_record (Fixture *fixture, const gchar *account_id,
+    const gchar *namespace_id, guint64 *out_offset, guint64 *out_sequence)
+{
+    g_autoptr (WyreboxJournalReader) reader = NULL;
+    g_autoptr (GError) error = NULL;
+
+    *out_offset = 0;
+    *out_sequence = 0;
+    reader = wyrebox_journal_reader_new (fixture->root, &error);
+    g_assert_no_error (error);
+    for (;;) {
+        g_auto (WyreboxJournalRecord) record = { 0 };
+        g_auto (WyreboxMailboxIdentityAssignedPayload) payload = { 0 };
+        gboolean eof = FALSE;
+
+        if (!wyrebox_journal_reader_read_next (reader, &record, &eof,
+            &error)) {
+            g_assert_no_error (error);
+            g_assert_true (eof);
+            return;
+        }
+        if (record.event_type !=
+            WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED)
+            continue;
+        g_assert_true (wyrebox_mailbox_identity_assigned_payload_decode (
+                record.payload, &payload, &error));
+        g_assert_no_error (error);
+        if (g_strcmp0 (payload.account_id, account_id) == 0 &&
+            g_strcmp0 (payload.namespace_id, namespace_id) == 0) {
+            *out_offset = record.offset;
+            *out_sequence = record.sequence;
+            return;
+        }
+    }
 }
 
 static guint
@@ -528,6 +578,164 @@ test_keys_do_not_collide (Fixture *fixture, gconstpointer user_data)
     g_assert_cmpuint (count_identity_records (fixture), ==, 2);
 }
 
+static void
+test_ensure_record_reports_position (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (WyreboxMailboxIdentityMinter) minter = NULL;
+    g_autoptr (GError) error = NULL;
+    g_autofree gchar *guid = NULL;
+    g_autofree gchar *again_guid = NULL;
+    Generator generator = { 0 };
+    gboolean appended = FALSE;
+    guint64 offset = 0;
+    guint64 sequence = 0;
+    guint64 again_offset = 0;
+    guint64 again_sequence = 0;
+    guint64 record_offset = 0;
+    guint64 record_sequence = 0;
+
+    /* An earlier record puts the new one at a nonzero offset. */
+    append_identity (fixture, "account-1", "inbox:account-1", GUID_A);
+    minter = new_minter (fixture, &generator, &error);
+    g_assert_no_error (error);
+
+    g_assert_true (wyrebox_mailbox_identity_minter_ensure_record (minter,
+        "account-1", WYREBOX_MAILBOX_IDENTITY_NAMESPACE_DERIVED_VIEW,
+        "view-1", &appended, &guid, &offset, &sequence, &error));
+    g_assert_no_error (error);
+    g_assert_true (appended);
+    find_identity_record (fixture, "account-1", "view-1", &record_offset,
+        &record_sequence);
+    g_assert_cmpuint (record_offset, >, 0);
+    g_assert_cmpuint (offset, ==, record_offset);
+    g_assert_cmpuint (sequence, ==, record_sequence);
+    g_assert_cmpuint (sequence, ==, 2);
+
+    g_assert_true (wyrebox_mailbox_identity_minter_ensure_record (minter,
+        "account-1", WYREBOX_MAILBOX_IDENTITY_NAMESPACE_DERIVED_VIEW,
+        "view-1", &appended, &again_guid, &again_offset, &again_sequence,
+        &error));
+    g_assert_no_error (error);
+    g_assert_false (appended);
+    g_assert_cmpstr (again_guid, ==, guid);
+    g_assert_cmpuint (again_offset, ==, offset);
+    g_assert_cmpuint (again_sequence, ==, sequence);
+    g_assert_cmpuint (count_identity_records (fixture), ==, 2);
+}
+
+static void
+test_ensure_record_after_rebuild (Fixture *fixture, gconstpointer user_data)
+{
+    g_autoptr (WyreboxMailboxIdentityMinter) minter = NULL;
+    g_autoptr (GError) error = NULL;
+    g_autofree gchar *guid = NULL;
+    Generator generator = { 0 };
+    gboolean appended = TRUE;
+    guint64 first_offset = 0;
+    guint64 first_sequence = 0;
+    guint64 second_offset = 0;
+    guint64 second_sequence = 0;
+    guint64 offset = 0;
+    guint64 sequence = 0;
+
+    append_identity (fixture, "account-1", "inbox:account-1",
+        "01890a5d-ac96-774b-8cce-b302099a8059");
+    append_identity_at (fixture, "account-1",
+        WYREBOX_MAILBOX_IDENTITY_NAMESPACE_DERIVED_VIEW, "view-1", GUID_A,
+        &first_offset, &first_sequence);
+    /* A later record of the same key loses, as in catch-up replay. */
+    append_identity_at (fixture, "account-1",
+        WYREBOX_MAILBOX_IDENTITY_NAMESPACE_DERIVED_VIEW, "view-1", GUID_B,
+        &second_offset, &second_sequence);
+    g_assert_cmpuint (first_offset, >, 0);
+    g_assert_cmpuint (second_offset, >, first_offset);
+
+    minter = new_minter (fixture, &generator, &error);
+    g_assert_no_error (error);
+    g_assert_true (wyrebox_mailbox_identity_minter_ensure_record (minter,
+        "account-1", WYREBOX_MAILBOX_IDENTITY_NAMESPACE_DERIVED_VIEW,
+        "view-1", &appended, &guid, &offset, &sequence, &error));
+    g_assert_no_error (error);
+    g_assert_false (appended);
+    g_assert_cmpstr (guid, ==, GUID_A);
+    g_assert_cmpuint (offset, ==, first_offset);
+    g_assert_cmpuint (sequence, ==, first_sequence);
+    g_assert_cmpuint (sequence, ==, 2);
+    g_assert_cmpint (generator.counter, ==, 0);
+}
+
+static void
+test_failed_ensure_record_reports_nothing (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (WyreboxMailboxIdentityMinter) minter = NULL;
+    g_autoptr (GError) error = NULL;
+    gchar *guid = (gchar *)"stale";
+    Generator generator = { .fail = TRUE };
+    gboolean appended = TRUE;
+    guint64 offset = 7;
+    guint64 sequence = 7;
+
+    minter = new_minter (fixture, &generator, &error);
+    g_assert_no_error (error);
+    g_assert_false (wyrebox_mailbox_identity_minter_ensure_record (minter,
+        "account-1", WYREBOX_MAILBOX_IDENTITY_NAMESPACE_DERIVED_VIEW,
+        "view-1", &appended, &guid, &offset, &sequence, &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_BUSY);
+    g_assert_false (appended);
+    g_assert_null (guid);
+    g_assert_cmpuint (offset, ==, 0);
+    g_assert_cmpuint (sequence, ==, 0);
+}
+
+static void
+test_failed_append_then_retry_reports_position (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (WyreboxMailboxIdentityMinter) minter = NULL;
+    g_autoptr (GError) error = NULL;
+    g_autofree gchar *retry_guid = NULL;
+    gchar *guid = (gchar *)"stale";
+    Generator generator = { 0 };
+    gint failures = 1;
+    gboolean appended = TRUE;
+    guint64 offset = 7;
+    guint64 sequence = 7;
+    guint64 record_offset = 0;
+    guint64 record_sequence = 0;
+
+    append_identity (fixture, "account-1", "inbox:account-1", GUID_A);
+    minter = new_minter (fixture, &generator, &error);
+    g_assert_no_error (error);
+    wyrebox_journal_writer_set_test_append_hook (fixture->writer,
+        fail_next_append, &failures, NULL);
+
+    g_test_expect_message (NULL, G_LOG_LEVEL_WARNING,
+        "mailbox identity append for account-1 failed: disk full");
+    g_assert_false (wyrebox_mailbox_identity_minter_ensure_record (minter,
+        "account-1", WYREBOX_MAILBOX_IDENTITY_NAMESPACE_DERIVED_VIEW,
+        "view-1", &appended, &guid, &offset, &sequence, &error));
+    g_test_assert_expected_messages ();
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_BUSY);
+    g_assert_false (appended);
+    g_assert_null (guid);
+    g_assert_cmpuint (offset, ==, 0);
+    g_assert_cmpuint (sequence, ==, 0);
+    g_clear_error (&error);
+
+    g_assert_true (wyrebox_mailbox_identity_minter_ensure_record (minter,
+        "account-1", WYREBOX_MAILBOX_IDENTITY_NAMESPACE_DERIVED_VIEW,
+        "view-1", &appended, &retry_guid, &offset, &sequence, &error));
+    g_assert_no_error (error);
+    g_assert_true (appended);
+    find_identity_record (fixture, "account-1", "view-1", &record_offset,
+        &record_sequence);
+    g_assert_cmpuint (offset, ==, record_offset);
+    g_assert_cmpuint (sequence, ==, record_sequence);
+    g_assert_cmpuint (sequence, ==, 2);
+}
+
 #define ADD_MINTER_TEST(path, func) \
         g_test_add ("/daemon/mailbox-identity-minter/" path, Fixture, NULL, \
             fixture_set_up, func, fixture_tear_down)
@@ -555,6 +763,14 @@ main (int argc, char **argv)
         test_bad_generator_output_fails);
     ADD_MINTER_TEST ("rejects-invalid-keys", test_rejects_invalid_keys);
     ADD_MINTER_TEST ("keys-do-not-collide", test_keys_do_not_collide);
+    ADD_MINTER_TEST ("ensure-record-reports-position",
+        test_ensure_record_reports_position);
+    ADD_MINTER_TEST ("ensure-record-after-rebuild",
+        test_ensure_record_after_rebuild);
+    ADD_MINTER_TEST ("failed-ensure-record-reports-nothing",
+        test_failed_ensure_record_reports_nothing);
+    ADD_MINTER_TEST ("failed-append-then-retry-reports-position",
+        test_failed_append_then_retry_reports_position);
 
     return g_test_run ();
 }

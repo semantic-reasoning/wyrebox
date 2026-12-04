@@ -18,12 +18,29 @@ struct _WyreboxMailboxIdentityMinter
      * Guards every field below and serializes minting.
      */
     GMutex mint_lock;
-    /* Registry key (see registry_key()) -> GUID. */
+    /* Registry key (see registry_key()) -> IdentityEntry. */
     GHashTable *guid_by_key;
     /* Set of every registered GUID. */
     GHashTable *guids;
     gboolean append_failure_logged;
 };
+
+/* The first identity record of a key. */
+typedef struct
+{
+    gchar *guid;
+    guint64 journal_offset;
+    guint64 journal_sequence;
+} IdentityEntry;
+
+static void
+identity_entry_free (gpointer data)
+{
+    IdentityEntry *entry = data;
+
+    g_free (entry->guid);
+    g_free (entry);
+}
 
 G_DEFINE_FINAL_TYPE (WyreboxMailboxIdentityMinter,
     wyrebox_mailbox_identity_minter, G_TYPE_OBJECT)
@@ -57,7 +74,7 @@ wyrebox_mailbox_identity_minter_init (WyreboxMailboxIdentityMinter *self)
 {
     g_mutex_init (&self->mint_lock);
     self->guid_by_key = g_hash_table_new_full (g_str_hash, g_str_equal,
-            g_free, g_free);
+            g_free, identity_entry_free);
     self->guids = g_hash_table_new_full (g_str_hash, g_str_equal, g_free,
             NULL);
 }
@@ -78,9 +95,14 @@ registry_key (const gchar *account_id,
 
 static void
 register_locked (WyreboxMailboxIdentityMinter *self, gchar *key,
-    const gchar *guid)
+    const gchar *guid, guint64 journal_offset, guint64 journal_sequence)
 {
-    g_hash_table_insert (self->guid_by_key, key, g_strdup (guid));
+    IdentityEntry *entry = g_new0 (IdentityEntry, 1);
+
+    entry->guid = g_strdup (guid);
+    entry->journal_offset = journal_offset;
+    entry->journal_sequence = journal_sequence;
+    g_hash_table_insert (self->guid_by_key, key, entry);
     g_hash_table_add (self->guids, g_strdup (guid));
 }
 
@@ -134,7 +156,8 @@ rebuild_registry (WyreboxMailboxIdentityMinter *self,
                 record.sequence);
             return FALSE;
         }
-        register_locked (self, g_steal_pointer (&key), payload.mailbox_guid);
+        register_locked (self, g_steal_pointer (&key), payload.mailbox_guid,
+            record.offset, record.sequence);
     }
 }
 
@@ -227,6 +250,7 @@ static gboolean
 mint_locked (WyreboxMailboxIdentityMinter *self, const gchar *account_id,
     WyreboxMailboxIdentityNamespaceKind namespace_kind,
     const gchar *namespace_id, gchar *owned_key, gchar **out_guid,
+    guint64 *out_journal_offset, guint64 *out_journal_sequence,
     GError **error)
 {
     g_autofree gchar *key = owned_key;
@@ -289,21 +313,26 @@ mint_locked (WyreboxMailboxIdentityMinter *self, const gchar *account_id,
      */
     g_assert (sequence != 0);
     self->append_failure_logged = FALSE;
-    register_locked (self, g_steal_pointer (&key), guid);
+    register_locked (self, g_steal_pointer (&key), guid, offset, sequence);
     if (out_guid != NULL)
         *out_guid = g_steal_pointer (&guid);
+    if (out_journal_offset != NULL)
+        *out_journal_offset = offset;
+    if (out_journal_sequence != NULL)
+        *out_journal_sequence = sequence;
     return TRUE;
 }
 
 gboolean
-wyrebox_mailbox_identity_minter_ensure (WyreboxMailboxIdentityMinter *self,
-    const gchar *account_id,
+wyrebox_mailbox_identity_minter_ensure_record (
+    WyreboxMailboxIdentityMinter *self, const gchar *account_id,
     WyreboxMailboxIdentityNamespaceKind namespace_kind,
     const gchar *namespace_id, gboolean *out_appended, gchar **out_guid,
+    guint64 *out_journal_offset, guint64 *out_journal_sequence,
     GError **error)
 {
     g_autofree gchar *key = NULL;
-    const gchar *existing = NULL;
+    const IdentityEntry *existing = NULL;
     gboolean ok = FALSE;
 
     g_return_val_if_fail (WYREBOX_IS_MAILBOX_IDENTITY_MINTER (self), FALSE);
@@ -313,6 +342,10 @@ wyrebox_mailbox_identity_minter_ensure (WyreboxMailboxIdentityMinter *self,
         *out_appended = FALSE;
     if (out_guid != NULL)
         *out_guid = NULL;
+    if (out_journal_offset != NULL)
+        *out_journal_offset = 0;
+    if (out_journal_sequence != NULL)
+        *out_journal_sequence = 0;
     if (!key_is_valid (account_id, namespace_kind, namespace_id, error))
         return FALSE;
 
@@ -321,18 +354,35 @@ wyrebox_mailbox_identity_minter_ensure (WyreboxMailboxIdentityMinter *self,
     existing = g_hash_table_lookup (self->guid_by_key, key);
     if (existing != NULL) {
         if (out_guid != NULL)
-            *out_guid = g_strdup (existing);
+            *out_guid = g_strdup (existing->guid);
+        if (out_journal_offset != NULL)
+            *out_journal_offset = existing->journal_offset;
+        if (out_journal_sequence != NULL)
+            *out_journal_sequence = existing->journal_sequence;
         g_mutex_unlock (&self->mint_lock);
         return TRUE;
     }
 
     ok = mint_locked (self, account_id, namespace_kind, namespace_id,
-            g_steal_pointer (&key), out_guid, error);
+            g_steal_pointer (&key), out_guid, out_journal_offset,
+            out_journal_sequence, error);
     g_mutex_unlock (&self->mint_lock);
 
     if (ok && out_appended != NULL)
         *out_appended = TRUE;
     return ok;
+}
+
+gboolean
+wyrebox_mailbox_identity_minter_ensure (WyreboxMailboxIdentityMinter *self,
+    const gchar *account_id,
+    WyreboxMailboxIdentityNamespaceKind namespace_kind,
+    const gchar *namespace_id, gboolean *out_appended, gchar **out_guid,
+    GError **error)
+{
+    return wyrebox_mailbox_identity_minter_ensure_record (self, account_id,
+               namespace_kind, namespace_id, out_appended, out_guid, NULL,
+               NULL, error);
 }
 
 gboolean
@@ -342,7 +392,7 @@ wyrebox_mailbox_identity_minter_lookup (WyreboxMailboxIdentityMinter *self,
     const gchar *namespace_id, gchar **out_guid)
 {
     g_autofree gchar *key = NULL;
-    const gchar *guid = NULL;
+    const IdentityEntry *entry = NULL;
 
     g_return_val_if_fail (WYREBOX_IS_MAILBOX_IDENTITY_MINTER (self), FALSE);
     g_return_val_if_fail (account_id != NULL, FALSE);
@@ -353,10 +403,10 @@ wyrebox_mailbox_identity_minter_lookup (WyreboxMailboxIdentityMinter *self,
 
     key = registry_key (account_id, namespace_kind, namespace_id);
     g_mutex_lock (&self->mint_lock);
-    guid = g_hash_table_lookup (self->guid_by_key, key);
-    if (guid != NULL && out_guid != NULL)
-        *out_guid = g_strdup (guid);
+    entry = g_hash_table_lookup (self->guid_by_key, key);
+    if (entry != NULL && out_guid != NULL)
+        *out_guid = g_strdup (entry->guid);
     g_mutex_unlock (&self->mint_lock);
 
-    return guid != NULL;
+    return entry != NULL;
 }

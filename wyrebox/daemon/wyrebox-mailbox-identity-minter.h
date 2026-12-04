@@ -94,6 +94,30 @@ gboolean wyrebox_mailbox_identity_minter_ensure (
     GError **error);
 
 /*
+ * Like wyrebox_mailbox_identity_minter_ensure(), and also reports where the
+ * key's identity record is in the journal: the start offset and sequence of
+ * the record this call appended, or of the key's first record, which is the
+ * one catch-up replay keeps. A caller can therefore insert the identity's
+ * catalog row before catch-up reaches the record, and catch-up then finds the
+ * same row.
+ *
+ * @out_journal_offset: (out) (optional): the record's start offset.
+ * @out_journal_sequence: (out) (optional): the record's sequence.
+ *
+ * On failure every out argument is cleared to FALSE, NULL or 0.
+ */
+gboolean wyrebox_mailbox_identity_minter_ensure_record (
+    WyreboxMailboxIdentityMinter *self,
+    const gchar *account_id,
+    WyreboxMailboxIdentityNamespaceKind namespace_kind,
+    const gchar *namespace_id,
+    gboolean *out_appended,
+    gchar **out_guid,
+    guint64 *out_journal_offset,
+    guint64 *out_journal_sequence,
+    GError **error);
+
+/*
  * Looks the key up in the registry without appending. Safe to call from any
  * thread.
  *
