@@ -101,6 +101,28 @@ def check_adr() -> None:
                            r"another catch-up pass .* then the socket opens")
     assert_section_matches(sections, decision,
                            r"before it inserts their `derived_views` rows")
+    assert_section_matches(sections, decision,
+                           r"Catch-up replay writes the row; derived-view "
+                           r"refresh also writes the identical row early")
+    assert_section_matches(sections, decision,
+                           r"wrote early \(item 9\) is the row replay would "
+                           r"write, so replay finds the key present and "
+                           r"writes nothing")
+    assert_section_matches(sections, decision,
+                           r"nothing else writes the table")
+    assert_section_matches(sections, decision,
+                           r"Every derived-view materializer operation that "
+                           r"writes a `derived_views` row first ensures the "
+                           r"view's identity")
+    assert_section_matches(sections, decision,
+                           r"orphan identity record, which a later catch-up "
+                           r"applies")
+    assert_section_matches(sections, decision,
+                           r"another GUID than the journal is corruption")
+    assert_section_matches(sections, decision,
+                           r"same DuckDB transaction as the `derived_views` "
+                           r"row, at the journal offset and sequence of the "
+                           r"key's first identity record")
     assert_section_matches(sections, decision, r"Automatic startup adoption")
     assert_section_matches(sections, decision, r"mailboxGuid @7 :Text")
     assert_section_matches(sections, decision,
