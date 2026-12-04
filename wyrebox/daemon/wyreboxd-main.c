@@ -599,7 +599,8 @@ run_daemon (int argc, char **argv)
 
     message_append_service =
         wyrebox_daemon_message_append_service_new_journaled (catalog_path,
-            journal_writer, object_store, materialization, &error);
+            journal_writer, object_store, materialization, identity_minter,
+            &error);
     if (message_append_service == NULL) {
         g_printerr ("wyreboxd: %s\n", error->message);
         return EX_OSERR;
