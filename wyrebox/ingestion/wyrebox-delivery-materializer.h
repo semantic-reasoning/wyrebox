@@ -403,5 +403,19 @@ gboolean wyrebox_delivery_materializer_list_mailboxes (
     GPtrArray **out_mailboxes,
     GError **error);
 
+/*
+ * Lists every `derived_views` row, ordered by account and view id, like
+ * wyrebox_delivery_materializer_list_mailboxes(); each element's mailbox_id
+ * holds the view id.
+ *
+ * @out_views: (out) (transfer full) (element-type
+ *   WyreboxDeliveryMaterializerMailboxKey): the rows; the array frees its
+ *   elements.
+ */
+gboolean wyrebox_delivery_materializer_list_derived_views (
+    WyreboxDeliveryMaterializer *self,
+    GPtrArray **out_views,
+    GError **error);
+
 G_END_DECLS
 /* *INDENT-ON* */

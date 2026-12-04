@@ -2111,6 +2111,45 @@ all_catalog_identities (const DaemonRoot *daemon_root)
 }
 
 static void
+test_wyreboxd_adopts_unconfigured_view_once (void)
+{
+    g_auto (DaemonRoot) daemon_root = { 0 };
+    g_autoptr (GSubprocess) subprocess = NULL;
+    g_autoptr (GError) error = NULL;
+    g_autofree char *journal = NULL;
+    g_autofree char *catalog = NULL;
+    g_autofree char *restarted = NULL;
+
+    /* A view row left by an older daemon; no view is configured now. */
+    daemon_root_init (&daemon_root);
+    g_assert_true (wyrebox_daemon_runtime_prepare_catalog
+            (daemon_root.journal_dir, daemon_root.catalog_path, FALSE,
+        &error));
+    g_assert_no_error (error);
+    exec_catalog_sql (daemon_root.catalog_path,
+        "INSERT INTO accounts (account_id) VALUES ('account-1');"
+        "INSERT INTO derived_views (view_id, account_id, imap_name, "
+        "definition_ref, is_selectable, is_visible) VALUES "
+        "('old-view', 'account-1', 'Old', 'wirelog:old-view', TRUE, TRUE);");
+
+    subprocess = start_daemon (&daemon_root);
+    stop_daemon (subprocess);
+    g_clear_object (&subprocess);
+
+    journal = journal_identity_records (&daemon_root);
+    g_assert_true (g_str_has_prefix (journal,
+        "derived_view|account-1|old-view|"));
+    g_assert_null (strchr (journal, ';'));
+    catalog = all_catalog_identities (&daemon_root);
+    g_assert_cmpstr (catalog, ==, journal);
+
+    subprocess = start_daemon (&daemon_root);
+    stop_daemon (subprocess);
+    restarted = journal_identity_records (&daemon_root);
+    g_assert_cmpstr (restarted, ==, journal);
+}
+
+static void
 test_wyreboxd_view_identity_survives_catalog_rebuild (void)
 {
     g_auto (DaemonRoot) daemon_root = { 0 };
@@ -2959,6 +2998,8 @@ main (int argc, char **argv)
     g_test_add_func ("/daemon-api/wyreboxd/"
         "view-identity-survives-catalog-rebuild",
         test_wyreboxd_view_identity_survives_catalog_rebuild);
+    g_test_add_func ("/daemon-api/wyreboxd/adopts-unconfigured-view-once",
+        test_wyreboxd_adopts_unconfigured_view_once);
     g_test_add_func ("/daemon-api/wyreboxd/fetches-message-bytes",
         test_wyreboxd_fetches_message_bytes);
     g_test_add_func ("/daemon-api/wyreboxd/searches-messages",
