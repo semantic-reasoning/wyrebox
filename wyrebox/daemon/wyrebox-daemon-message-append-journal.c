@@ -18,6 +18,7 @@ typedef struct
     WyreboxJournalWriter *journal_writer;
     WyreboxLocalObjectStore *object_store;
     WyreboxDaemonDeliveryMaterialization *materialization;
+    WyreboxMailboxIdentityMinter *identity_minter;
 } MessageAppendJournal;
 
 typedef struct
@@ -60,6 +61,7 @@ message_append_journal_free (gpointer data)
         duckdb_close (&self->database);
     g_clear_object (&self->journal_writer);
     g_clear_object (&self->object_store);
+    g_clear_object (&self->identity_minter);
     g_clear_object (&self->materialization);
     g_mutex_clear (&self->connection_mutex);
     g_free (self);
@@ -271,7 +273,8 @@ check_materialized_mailbox (MessageAppendJournal *self,
 
 static gboolean
 check_append_destination (MessageAppendJournal *self,
-    const WyreboxDaemonMessageAppendRequest *request, GError **error)
+    const WyreboxDaemonMessageAppendRequest *request,
+    const char *resolved_inbox_id, GError **error)
 {
     g_autofree char *expected_inbox_id = NULL;
     g_auto (duckdb_prepared_statement) statement = NULL;
@@ -331,6 +334,7 @@ check_append_destination (MessageAppendJournal *self,
     expected_inbox_id = wyrebox_delivery_materializer_inbox_fallback_id (
         request->account_identity);
     if (g_strcmp0 (request->mailbox_id, expected_inbox_id) != 0 ||
+        g_strcmp0 (resolved_inbox_id, expected_inbox_id) != 0 ||
         request->uid_validity != APPEND_MAILBOX_UIDVALIDITY) {
         g_set_error (error,
             G_IO_ERROR,
@@ -524,6 +528,8 @@ append_message (const WyreboxDaemonRequestIdentity *identity,
 {
     MessageAppendJournal *self = user_data;
     AppendGuardedContext guarded_context = { 0 };
+    g_autofree char *fallback_inbox_id = NULL;
+    g_autofree char *resolved_inbox_id = NULL;
     g_auto (WyreboxEmlMetadata) metadata = { 0 };
     guint64 journal_offset = 0;
     guint64 journal_sequence = 0;
@@ -538,11 +544,44 @@ append_message (const WyreboxDaemonRequestIdentity *identity,
             error))
         return FALSE;
 
+    /*
+     * The fallback INBOX id is accepted, and minted, only while it is the
+     * id delivery materialization would give the account's INBOX. The
+     * resolution takes the materialization lock, which must come before
+     * connection_mutex.
+     */
+    fallback_inbox_id = wyrebox_delivery_materializer_inbox_fallback_id (
+        request->account_identity);
+    if (g_strcmp0 (request->mailbox_id, fallback_inbox_id) == 0) {
+        g_autoptr (GError) local_error = NULL;
+
+        /* Temporary, as for delivery to the same INBOX. */
+        if (!wyrebox_daemon_delivery_materialization_resolve_inbox_id (
+                self->materialization, request->account_identity,
+                &resolved_inbox_id, &local_error)) {
+            g_set_error (error,
+                G_IO_ERROR,
+                G_IO_ERROR_BUSY,
+                "INBOX of %s cannot be resolved for an append (%s %d): %s",
+                request->account_identity,
+                g_quark_to_string (local_error->domain), local_error->code,
+                local_error->message);
+            return FALSE;
+        }
+    }
+
     {
         g_autoptr (GMutexLocker) locker =
             g_mutex_locker_new (&self->connection_mutex);
 
-        if (!check_append_destination (self, request, error))
+        if (!check_append_destination (self, request, resolved_inbox_id,
+            error))
+            return FALSE;
+
+        if (!wyrebox_mailbox_identity_minter_ensure (self->identity_minter,
+            request->account_identity,
+            WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX, request->mailbox_id,
+            NULL, NULL, error))
             return FALSE;
 
         if (!reserve_destination_uid (self, request, &reserved_uid, error))
@@ -578,7 +617,8 @@ WyreboxDaemonMessageAppendService *
 wyrebox_daemon_message_append_service_new_journaled (const char *catalog_path,
     WyreboxJournalWriter *journal_writer,
     WyreboxLocalObjectStore *object_store,
-    WyreboxDaemonDeliveryMaterialization *materialization, GError **error)
+    WyreboxDaemonDeliveryMaterialization *materialization,
+    WyreboxMailboxIdentityMinter *identity_minter, GError **error)
 {
     g_autoptr (MessageAppendJournal) self = NULL;
 
@@ -587,6 +627,8 @@ wyrebox_daemon_message_append_service_new_journaled (const char *catalog_path,
     g_return_val_if_fail (WYREBOX_IS_LOCAL_OBJECT_STORE (object_store), NULL);
     g_return_val_if_fail (WYREBOX_IS_DAEMON_DELIVERY_MATERIALIZATION
             (materialization), NULL);
+    g_return_val_if_fail (WYREBOX_IS_MAILBOX_IDENTITY_MINTER (
+            identity_minter), NULL);
     g_return_val_if_fail (error == NULL || *error == NULL, NULL);
 
     self = g_new0 (MessageAppendJournal, 1);
@@ -594,6 +636,7 @@ wyrebox_daemon_message_append_service_new_journaled (const char *catalog_path,
     self->journal_writer = g_object_ref (journal_writer);
     self->object_store = g_object_ref (object_store);
     self->materialization = g_object_ref (materialization);
+    self->identity_minter = g_object_ref (identity_minter);
 
     if (!wyrebox_duckdb_open_shared (catalog_path, &self->database, error))
         return NULL;

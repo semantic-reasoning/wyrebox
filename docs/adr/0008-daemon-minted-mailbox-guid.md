@@ -77,8 +77,10 @@ that the storage ID is the only UUIDv7 that `wyreboxd` generates.
    end.
 
 5. **Minting happens only on write paths and at startup.** Mint points are
-   delivery (the shared pipe and LMTP ingestion path), APPEND to an INBOX that
-   has no identity, derived-view refresh, startup adoption, and a future CREATE.
+   delivery (the shared pipe and LMTP ingestion path), APPEND to a destination
+   that has no identity (an account's never-materialized INBOX, or a mailbox
+   that predates adoption), derived-view refresh, startup adoption, and a
+   future CREATE.
    Derived-view minting is tied to the single `derived_views` insert site in the
    derived-view materializer, which both the Wirelog view refresh and the
    fact-mutation view materialization reach. The delivery and APPEND key uses
