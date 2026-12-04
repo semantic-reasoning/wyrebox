@@ -3,6 +3,7 @@
 #include "wyrebox-derived-view-imap-name.h"
 #include "wyrebox-derived-view-membership-changed-payload.h"
 #include "wyrebox-duckdb-shared.h"
+#include "wyrebox-mailbox-identity-row.h"
 
 #include <duckdb.h>
 #include <gio/gio.h>
@@ -15,6 +16,10 @@ struct _WyreboxDerivedViewMaterializer
     gchar *path;
     duckdb_database database;
     duckdb_connection connection;
+
+    WyreboxDerivedViewIdentityFunc identity_func;
+    gpointer identity_data;
+    GDestroyNotify identity_destroy;
 };
 
 G_DEFINE_TYPE (WyreboxDerivedViewMaterializer,
@@ -236,6 +241,128 @@ materializer_insert_account (WyreboxDerivedViewMaterializer *self,
            && materializer_execute_prepared (statement, error);
 }
 
+/*
+ * Reads the GUID of the view's mailbox_identities row into @out_guid, or
+ * leaves it NULL when the view has no row.
+ */
+static gboolean
+materializer_select_view_guid (WyreboxDerivedViewMaterializer *self,
+    const gchar *account_id, const gchar *view_id, gchar **out_guid,
+    GError **error)
+{
+    g_auto (duckdb_prepared_statement) statement = NULL;
+    g_auto (duckdb_result) result = { 0 };
+    char *guid = NULL;
+
+    *out_guid = NULL;
+    if (!materializer_prepare (self,
+        "SELECT mailbox_guid FROM mailbox_identities WHERE account_id = ? "
+        "AND namespace_kind = 'derived_view' AND namespace_id = ?;",
+        &statement, error) ||
+        !bind_varchar (statement, 1, account_id, error) ||
+        !bind_varchar (statement, 2, view_id, error))
+        return FALSE;
+
+    if (duckdb_execute_prepared (statement, &result) != DuckDBSuccess) {
+        g_set_error (error,
+            G_IO_ERROR,
+            G_IO_ERROR_FAILED,
+            "DuckDB derived view materializer identity select failed: %s",
+            duckdb_result_error (&result) != NULL ?
+            duckdb_result_error (&result) : "unknown DuckDB error");
+        return FALSE;
+    }
+
+    if (duckdb_row_count (&result) == 0)
+        return TRUE;
+    if (duckdb_column_count (&result) != 1 ||
+        duckdb_value_is_null (&result, 0, 0)) {
+        g_set_error (error,
+            G_IO_ERROR,
+            G_IO_ERROR_INVALID_DATA,
+            "derived view identity of %s/%s is malformed", account_id,
+            view_id);
+        return FALSE;
+    }
+
+    guid = duckdb_value_varchar (&result, 0, 0);
+    *out_guid = g_strdup (guid);
+    duckdb_free (guid);
+    return TRUE;
+}
+
+/*
+ * Makes sure the view has its identity row (ADR 0008) before its
+ * derived_views row exists: the identity function mints the identity when
+ * the minter lacks the key and reports its journal record, and the row is
+ * written as catch-up replay would write it, so replaying the record later
+ * changes nothing.
+ */
+static gboolean
+materializer_ensure_view_identity (WyreboxDerivedViewMaterializer *self,
+    const gchar *account_id, const gchar *view_id, GError **error)
+{
+    g_autoptr (GError) local_error = NULL;
+    g_autofree gchar *guid = NULL;
+    g_autofree gchar *existing = NULL;
+    guint64 journal_offset = 0;
+    guint64 journal_sequence = 0;
+    WyreboxMailboxIdentityAssignedPayload payload = { 0 };
+
+    if (self->identity_func == NULL)
+        return TRUE;
+
+    if (!self->identity_func (account_id, view_id, self->identity_data,
+        &guid, &journal_offset, &journal_sequence, &local_error)) {
+        if (local_error == NULL) {
+            g_set_error (error,
+                G_IO_ERROR,
+                G_IO_ERROR_FAILED,
+                "derived view identity of %s/%s failed without an error",
+                account_id, view_id);
+            return FALSE;
+        }
+        g_propagate_error (error, g_steal_pointer (&local_error));
+        return FALSE;
+    }
+
+    if (!wyrebox_mailbox_guid_text_is_valid (guid) || journal_sequence == 0) {
+        g_set_error (error,
+            G_IO_ERROR,
+            G_IO_ERROR_FAILED,
+            "derived view identity of %s/%s has an invalid GUID or no "
+            "journal record", account_id, view_id);
+        return FALSE;
+    }
+
+    if (!materializer_select_view_guid (self, account_id, view_id, &existing,
+        error))
+        return FALSE;
+
+    /*
+     * The row insert below is first-wins and does not compare GUIDs for an
+     * existing key, so a row that disagrees with the minter is caught here.
+     */
+    if (existing != NULL) {
+        if (g_strcmp0 (existing, guid) == 0)
+            return TRUE;
+
+        g_set_error (error,
+            G_IO_ERROR,
+            G_IO_ERROR_INVALID_DATA,
+            "derived view %s/%s has identity %s in the catalog but %s in the "
+            "journal", account_id, view_id, existing, guid);
+        return FALSE;
+    }
+
+    payload.account_id = (char *)account_id;
+    payload.namespace_kind = WYREBOX_MAILBOX_IDENTITY_NAMESPACE_DERIVED_VIEW;
+    payload.namespace_id = (char *)view_id;
+    payload.mailbox_guid = guid;
+    return wyrebox_mailbox_identity_row_insert (self->connection, &payload,
+               journal_offset, journal_sequence, error);
+}
+
 static gboolean
 materializer_ensure_derived_view (WyreboxDerivedViewMaterializer *self,
     const gchar *account_id, const gchar *view_id, const gchar *imap_name,
@@ -243,6 +370,9 @@ materializer_ensure_derived_view (WyreboxDerivedViewMaterializer *self,
 {
     g_auto (duckdb_prepared_statement) statement = NULL;
     guint64 count = 0;
+
+    if (!materializer_ensure_view_identity (self, account_id, view_id, error))
+        return FALSE;
 
     if (!materializer_prepare (self,
         "INSERT OR IGNORE INTO derived_views ("
@@ -1185,6 +1315,8 @@ wyrebox_derived_view_materializer_finalize (GObject *object)
     WyreboxDerivedViewMaterializer *self =
         WYREBOX_DERIVED_VIEW_MATERIALIZER (object);
 
+    if (self->identity_destroy != NULL)
+        self->identity_destroy (self->identity_data);
     if (self->connection != NULL)
         duckdb_disconnect (&self->connection);
     if (self->database != NULL)
@@ -1207,6 +1339,25 @@ wyrebox_derived_view_materializer_class_init
 static void
 wyrebox_derived_view_materializer_init (WyreboxDerivedViewMaterializer *self)
 {
+}
+
+void
+wyrebox_derived_view_materializer_set_identity_func (
+    WyreboxDerivedViewMaterializer *self, WyreboxDerivedViewIdentityFunc func,
+    gpointer user_data, GDestroyNotify destroy)
+{
+    GDestroyNotify old_destroy = NULL;
+    gpointer old_data = NULL;
+
+    g_return_if_fail (WYREBOX_IS_DERIVED_VIEW_MATERIALIZER (self));
+
+    old_destroy = self->identity_destroy;
+    old_data = self->identity_data;
+    self->identity_func = func;
+    self->identity_data = user_data;
+    self->identity_destroy = destroy;
+    if (old_destroy != NULL)
+        old_destroy (old_data);
 }
 
 WyreboxDerivedViewMaterializer *

@@ -1972,9 +1972,364 @@ test_refresh_requires_visible_ordinary_membership (void)
     remove_catalog (path);
 }
 
+#define VIEW_GUID_A "01890a5d-ac96-774b-bcce-b302099a8057"
+#define VIEW_GUID_B "01890a5d-ac96-774b-8cce-b302099a8058"
+#define TEST_RULE_VERSION \
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+typedef enum
+{
+    IDENTITY_ENTRY_APPLY,
+    IDENTITY_ENTRY_REFRESH,
+    IDENTITY_ENTRY_REFRESH_MESSAGES,
+} IdentityEntryPoint;
+
+typedef struct
+{
+    const gchar *guid;
+    guint64 journal_offset;
+    guint64 journal_sequence;
+    gboolean fail;
+    gboolean fail_without_error;
+    guint calls;
+    gchar *account_id;
+    gchar *view_id;
+    guint destroyed;
+} FakeIdentity;
+
+static void
+fake_identity_clear (FakeIdentity *identity)
+{
+    g_clear_pointer (&identity->account_id, g_free);
+    g_clear_pointer (&identity->view_id, g_free);
+}
+
+static gboolean
+fake_identity_func (const gchar *account_id, const gchar *view_id,
+    gpointer user_data, gchar **out_guid, guint64 *out_journal_offset,
+    guint64 *out_journal_sequence, GError **error)
+{
+    FakeIdentity *identity = user_data;
+
+    identity->calls++;
+    g_free (identity->account_id);
+    identity->account_id = g_strdup (account_id);
+    g_free (identity->view_id);
+    identity->view_id = g_strdup (view_id);
+    if (identity->fail) {
+        g_set_error (error, G_IO_ERROR, G_IO_ERROR_BUSY,
+            "identity append failed");
+        return FALSE;
+    }
+    if (identity->fail_without_error)
+        return FALSE;
+
+    *out_guid = g_strdup (identity->guid);
+    *out_journal_offset = identity->journal_offset;
+    *out_journal_sequence = identity->journal_sequence;
+    return TRUE;
+}
+
+static void
+fake_identity_destroy (gpointer user_data)
+{
+    FakeIdentity *identity = user_data;
+
+    identity->destroyed++;
+}
+
+static WyreboxDerivedViewMaterializer *
+new_identity_materializer (const gchar *path, FakeIdentity *identity)
+{
+    g_autoptr (WyreboxDerivedViewMaterializer) materializer = NULL;
+    g_autoptr (GError) error = NULL;
+
+    materializer = wyrebox_derived_view_materializer_new_duckdb (path, &error);
+    g_assert_no_error (error);
+    wyrebox_derived_view_materializer_set_identity_func (materializer,
+        fake_identity_func, identity, fake_identity_destroy);
+
+    return g_steal_pointer (&materializer);
+}
+
+static gboolean
+run_identity_entry (WyreboxDerivedViewMaterializer *materializer,
+    IdentityEntryPoint entry, GError **error)
+{
+    g_autoptr (GPtrArray) memberships = new_memberships ();
+    g_autoptr (GPtrArray) changes = NULL;
+    const gchar *const message_ids[] = { "msg-1", NULL };
+
+    add_membership (memberships, "view-project-alpha", "msg-1");
+    switch (entry) {
+    case IDENTITY_ENTRY_APPLY:
+        return wyrebox_derived_view_materializer_apply_memberships_with_changes
+                   (materializer, "account-1", "view-project-alpha",
+                   "Project Alpha", "wirelog:project-alpha", TEST_RULE_VERSION,
+                   1000, memberships, &changes, error);
+    case IDENTITY_ENTRY_REFRESH:
+        return
+            wyrebox_derived_view_materializer_refresh_memberships_with_changes
+                (materializer, "account-1", "view-project-alpha",
+                "Project Alpha", "wirelog:project-alpha", TEST_RULE_VERSION,
+                1000, memberships, &changes, error);
+    case IDENTITY_ENTRY_REFRESH_MESSAGES:
+    default:
+        return
+            wyrebox_derived_view_materializer_refresh_message_memberships_with_changes
+                (materializer, "account-1", "view-project-alpha",
+                "Project Alpha", "wirelog:project-alpha", TEST_RULE_VERSION,
+                1000, message_ids, memberships, &changes, error);
+    }
+}
+
+static gchar *
+query_identity_rows (const gchar *path)
+{
+    TestDuckdbFixture fixture = { 0 };
+    gchar *rows = NULL;
+
+    open_duckdb_fixture (path, &fixture);
+    rows = query_string (fixture.connection,
+            "SELECT COALESCE(string_agg(account_id || '|' || namespace_kind "
+            "|| '|' || namespace_id || '|' || mailbox_guid || '|' || "
+            "journal_offset || '|' || journal_sequence, ';' "
+            "ORDER BY namespace_kind, namespace_id), '') "
+            "FROM mailbox_identities;");
+    close_duckdb_fixture (&fixture);
+
+    return rows;
+}
+
+static void
+seed_identity_row (const gchar *path, const gchar *namespace_kind,
+    const gchar *namespace_id, const gchar *guid)
+{
+    TestDuckdbFixture fixture = { 0 };
+    g_autofree gchar *sql = NULL;
+
+    sql = g_strdup_printf ("INSERT INTO mailbox_identities (account_id, "
+            "namespace_kind, namespace_id, mailbox_guid, journal_offset, "
+            "journal_sequence) VALUES ('account-1', '%s', '%s', '%s', 10, 1);",
+            namespace_kind, namespace_id, guid);
+    open_duckdb_fixture (path, &fixture);
+    execute_sql (fixture.connection, sql);
+    close_duckdb_fixture (&fixture);
+}
+
+static void
+assert_no_view_state (const gchar *path)
+{
+    g_assert_cmpuint (query_derived_view_count (path), ==, 0);
+    g_assert_cmpuint (query_count (path, "derived_view_memberships"), ==, 0);
+    g_assert_cmpuint (query_count (path,
+        "mailbox_uid_state WHERE namespace_kind = 'derived_view'"), ==, 0);
+}
+
+static void
+test_identity_row_written_with_view (gconstpointer user_data)
+{
+    IdentityEntryPoint entry = GPOINTER_TO_INT (user_data);
+    g_autofree gchar *path = create_catalog ();
+    g_autofree gchar *rows = NULL;
+    g_autofree gchar *rows_again = NULL;
+    g_autoptr (GError) error = NULL;
+    FakeIdentity identity = {
+        .guid = VIEW_GUID_A,
+        .journal_offset = 4096,
+        .journal_sequence = 7,
+    };
+
+    seed_messages (path);
+    {
+        g_autoptr (WyreboxDerivedViewMaterializer) materializer =
+            new_identity_materializer (path, &identity);
+
+        g_assert_true (run_identity_entry (materializer, entry, &error));
+        g_assert_no_error (error);
+        g_assert_cmpuint (identity.calls, ==, 1);
+        g_assert_cmpstr (identity.account_id, ==, "account-1");
+        g_assert_cmpstr (identity.view_id, ==, "view-project-alpha");
+
+        /* A second run finds the same row and keeps it. */
+        g_assert_true (run_identity_entry (materializer, entry, &error));
+        g_assert_no_error (error);
+        g_assert_cmpuint (identity.calls, ==, 2);
+    }
+    g_assert_cmpuint (identity.destroyed, ==, 1);
+
+    rows = query_identity_rows (path);
+    g_assert_cmpstr (rows, ==, "account-1|derived_view|view-project-alpha|"
+        VIEW_GUID_A "|4096|7");
+    g_assert_cmpuint (query_derived_view_count (path), ==, 1);
+    g_assert_cmpuint (query_count (path, "derived_view_memberships"), ==, 1);
+
+    fake_identity_clear (&identity);
+    remove_catalog (path);
+}
+
+static void
+test_identity_failure_rolls_back_view (gconstpointer user_data)
+{
+    IdentityEntryPoint entry = GPOINTER_TO_INT (user_data);
+    g_autofree gchar *path = create_catalog ();
+    g_autoptr (GError) error = NULL;
+    FakeIdentity identity = { .fail = TRUE };
+
+    seed_messages (path);
+    {
+        g_autoptr (WyreboxDerivedViewMaterializer) materializer =
+            new_identity_materializer (path, &identity);
+
+        g_assert_false (run_identity_entry (materializer, entry, &error));
+        g_assert_error (error, G_IO_ERROR, G_IO_ERROR_BUSY);
+    }
+
+    g_assert_cmpuint (identity.calls, ==, 1);
+    g_assert_cmpuint (query_count (path, "mailbox_identities"), ==, 0);
+    assert_no_view_state (path);
+
+    fake_identity_clear (&identity);
+    remove_catalog (path);
+}
+
+static void
+test_identity_guid_mismatch_fails (void)
+{
+    g_autofree gchar *path = create_catalog ();
+    g_autofree gchar *rows = NULL;
+    g_autoptr (GError) error = NULL;
+    FakeIdentity identity = { .guid = VIEW_GUID_A, .journal_sequence = 7 };
+
+    seed_messages (path);
+    seed_identity_row (path, "derived_view", "view-project-alpha",
+        VIEW_GUID_B);
+    {
+        g_autoptr (WyreboxDerivedViewMaterializer) materializer =
+            new_identity_materializer (path, &identity);
+
+        g_assert_false (run_identity_entry (materializer,
+            IDENTITY_ENTRY_REFRESH, &error));
+        g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+    }
+
+    rows = query_identity_rows (path);
+    g_assert_cmpstr (rows, ==, "account-1|derived_view|view-project-alpha|"
+        VIEW_GUID_B "|10|1");
+    assert_no_view_state (path);
+
+    fake_identity_clear (&identity);
+    remove_catalog (path);
+}
+
+static void
+test_identity_guid_bound_elsewhere_fails (void)
+{
+    g_autofree gchar *path = create_catalog ();
+    g_autoptr (GError) error = NULL;
+    FakeIdentity identity = { .guid = VIEW_GUID_A, .journal_sequence = 7 };
+
+    seed_messages (path);
+    seed_identity_row (path, "mailbox", "mbox-1", VIEW_GUID_A);
+    {
+        g_autoptr (WyreboxDerivedViewMaterializer) materializer =
+            new_identity_materializer (path, &identity);
+
+        g_assert_false (run_identity_entry (materializer,
+            IDENTITY_ENTRY_REFRESH, &error));
+        g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+        g_assert_nonnull (strstr (error->message, "already bound"));
+    }
+
+    g_assert_cmpuint (query_count (path, "mailbox_identities"), ==, 1);
+    assert_no_view_state (path);
+
+    fake_identity_clear (&identity);
+    remove_catalog (path);
+}
+
+/* Each identity function result that must not reach the catalog. */
+static const FakeIdentity unusable_identities[] = {
+    { .guid = "not-a-guid", .journal_sequence = 7 },
+    { .guid = VIEW_GUID_A, .journal_sequence = 0 },
+    { .guid = VIEW_GUID_A, .journal_sequence = 7,
+      .fail_without_error = TRUE },
+};
+
+static void
+test_identity_unusable_result_fails (gconstpointer user_data)
+{
+    const FakeIdentity *unusable = user_data;
+    g_autofree gchar *path = create_catalog ();
+    g_autoptr (GError) error = NULL;
+    FakeIdentity identity = *unusable;
+
+    seed_messages (path);
+    {
+        g_autoptr (WyreboxDerivedViewMaterializer) materializer =
+            new_identity_materializer (path, &identity);
+
+        g_assert_false (run_identity_entry (materializer,
+            IDENTITY_ENTRY_REFRESH, &error));
+        g_assert_error (error, G_IO_ERROR, G_IO_ERROR_FAILED);
+    }
+
+    g_assert_cmpuint (query_count (path, "mailbox_identities"), ==, 0);
+    assert_no_view_state (path);
+
+    fake_identity_clear (&identity);
+    remove_catalog (path);
+}
+
+static void
+test_identity_func_replaced_and_cleared (void)
+{
+    g_autofree gchar *path = create_catalog ();
+    g_autoptr (GError) error = NULL;
+    FakeIdentity first = { .guid = VIEW_GUID_A, .journal_sequence = 7 };
+    FakeIdentity second = { .guid = VIEW_GUID_A, .journal_sequence = 7 };
+
+    seed_messages (path);
+    {
+        g_autoptr (WyreboxDerivedViewMaterializer) materializer =
+            new_identity_materializer (path, &first);
+
+        wyrebox_derived_view_materializer_set_identity_func (materializer,
+            fake_identity_func, &second, fake_identity_destroy);
+        g_assert_cmpuint (first.destroyed, ==, 1);
+
+        /* Without an identity function no identity row is written. */
+        wyrebox_derived_view_materializer_set_identity_func (materializer,
+            NULL, NULL, NULL);
+        g_assert_cmpuint (second.destroyed, ==, 1);
+        g_assert_true (run_identity_entry (materializer,
+            IDENTITY_ENTRY_REFRESH, &error));
+        g_assert_no_error (error);
+    }
+
+    g_assert_cmpuint (first.calls, ==, 0);
+    g_assert_cmpuint (second.calls, ==, 0);
+    g_assert_cmpuint (first.destroyed, ==, 1);
+    g_assert_cmpuint (second.destroyed, ==, 1);
+    g_assert_cmpuint (query_count (path, "mailbox_identities"), ==, 0);
+    g_assert_cmpuint (query_derived_view_count (path), ==, 1);
+
+    remove_catalog (path);
+}
+
 int
 main (int argc, char **argv)
 {
+    const struct
+    {
+        const gchar *name;
+        IdentityEntryPoint entry;
+    } identity_entries[] = {
+        { "apply", IDENTITY_ENTRY_APPLY },
+        { "refresh", IDENTITY_ENTRY_REFRESH },
+        { "refresh-messages", IDENTITY_ENTRY_REFRESH_MESSAGES },
+    };
+
     g_test_init (&argc, &argv, NULL);
 
     g_test_add_func ("/wirelog/derived-view-materializer/applies-two",
@@ -2062,6 +2417,40 @@ main (int argc, char **argv)
     g_test_add_func (
         "/wirelog/derived-view-materializer/ordinary-membership",
         test_refresh_requires_visible_ordinary_membership);
+
+    for (guint i = 0; i < G_N_ELEMENTS (identity_entries); i++) {
+        g_autofree gchar *written = g_strdup_printf (
+            "/wirelog/derived-view-materializer/identity-row-with-view/%s",
+            identity_entries[i].name);
+        g_autofree gchar *rolled_back = g_strdup_printf (
+            "/wirelog/derived-view-materializer/identity-failure-rolls-back/%s",
+            identity_entries[i].name);
+
+        g_test_add_data_func (written,
+            GINT_TO_POINTER (identity_entries[i].entry),
+            test_identity_row_written_with_view);
+        g_test_add_data_func (rolled_back,
+            GINT_TO_POINTER (identity_entries[i].entry),
+            test_identity_failure_rolls_back_view);
+    }
+    g_test_add_func (
+        "/wirelog/derived-view-materializer/identity-guid-mismatch",
+        test_identity_guid_mismatch_fails);
+    g_test_add_func (
+        "/wirelog/derived-view-materializer/identity-guid-bound-elsewhere",
+        test_identity_guid_bound_elsewhere_fails);
+    g_test_add_data_func (
+        "/wirelog/derived-view-materializer/identity-invalid-guid",
+        &unusable_identities[0], test_identity_unusable_result_fails);
+    g_test_add_data_func (
+        "/wirelog/derived-view-materializer/identity-zero-sequence",
+        &unusable_identities[1], test_identity_unusable_result_fails);
+    g_test_add_data_func (
+        "/wirelog/derived-view-materializer/identity-failure-without-error",
+        &unusable_identities[2], test_identity_unusable_result_fails);
+    g_test_add_func (
+        "/wirelog/derived-view-materializer/identity-func-replaced",
+        test_identity_func_replaced_and_cleared);
 
     return g_test_run ();
 }
