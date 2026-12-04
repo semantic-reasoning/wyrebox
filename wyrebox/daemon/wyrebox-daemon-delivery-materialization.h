@@ -188,6 +188,20 @@ gboolean wyrebox_daemon_delivery_materialization_list_mailboxes (
     GPtrArray **out_mailboxes,
     GError **error);
 
+/*
+ * Lists every `derived_views` row with
+ * wyrebox_delivery_materializer_list_derived_views(), with the same locking
+ * as wyrebox_daemon_delivery_materialization_list_mailboxes().
+ *
+ * @out_views: (out) (transfer full) (element-type
+ *   WyreboxDeliveryMaterializerMailboxKey): the rows; mailbox_id holds the
+ *   view id.
+ */
+gboolean wyrebox_daemon_delivery_materialization_list_derived_views (
+    WyreboxDaemonDeliveryMaterialization *self,
+    GPtrArray **out_views,
+    GError **error);
+
 gboolean wyrebox_daemon_delivery_materialization_is_retry_pending (
     WyreboxDaemonDeliveryMaterialization *self);
 

@@ -899,61 +899,84 @@ wyrebox_delivery_materializer_mailbox_key_free (
     g_free (key);
 }
 
-gboolean
-wyrebox_delivery_materializer_list_mailboxes (
-    WyreboxDeliveryMaterializer *self, GPtrArray **out_mailboxes,
-    GError **error)
+/* Lists the (account_id, id) rows that @sql selects, as mailbox keys. */
+static gboolean
+materializer_list_keys (WyreboxDeliveryMaterializer *self, const gchar *sql,
+    const gchar *what, GPtrArray **out_keys, GError **error)
 {
     g_auto (duckdb_result) result = { 0 };
-    g_autoptr (GPtrArray) mailboxes = NULL;
+    g_autoptr (GPtrArray) keys = NULL;
     idx_t rows = 0;
 
-    g_return_val_if_fail (WYREBOX_IS_DELIVERY_MATERIALIZER (self), FALSE);
-    g_return_val_if_fail (out_mailboxes != NULL, FALSE);
-    g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
-
-    if (duckdb_query (self->connection,
-        "SELECT account_id, mailbox_id FROM mailboxes "
-        "ORDER BY account_id, mailbox_id;", &result) != DuckDBSuccess) {
+    if (duckdb_query (self->connection, sql, &result) != DuckDBSuccess) {
         const char *detail = duckdb_result_error (&result);
 
         g_set_error (error,
             G_IO_ERROR,
             G_IO_ERROR_FAILED,
-            "DuckDB delivery materializer mailbox listing failed: %s",
+            "DuckDB delivery materializer %s listing failed: %s", what,
             detail != NULL ? detail : "unknown DuckDB error");
         return FALSE;
     }
 
-    mailboxes = g_ptr_array_new_with_free_func ((GDestroyNotify)
+    keys = g_ptr_array_new_with_free_func ((GDestroyNotify)
             wyrebox_delivery_materializer_mailbox_key_free);
     rows = duckdb_row_count (&result);
     for (idx_t row = 0; row < rows; row++) {
         WyreboxDeliveryMaterializerMailboxKey *key = NULL;
         char *account_id = duckdb_value_varchar (&result, 0, row);
-        char *mailbox_id = duckdb_value_varchar (&result, 1, row);
+        char *id = duckdb_value_varchar (&result, 1, row);
 
-        if (account_id == NULL || mailbox_id == NULL) {
+        if (account_id == NULL || id == NULL) {
             duckdb_free (account_id);
-            duckdb_free (mailbox_id);
+            duckdb_free (id);
             g_set_error (error,
                 G_IO_ERROR,
                 G_IO_ERROR_INVALID_DATA,
-                "mailbox row %" G_GUINT64_FORMAT " is malformed",
+                "%s row %" G_GUINT64_FORMAT " is malformed", what,
                 (guint64)row);
             return FALSE;
         }
 
         key = g_new0 (WyreboxDeliveryMaterializerMailboxKey, 1);
         key->account_id = g_strdup (account_id);
-        key->mailbox_id = g_strdup (mailbox_id);
+        key->mailbox_id = g_strdup (id);
         duckdb_free (account_id);
-        duckdb_free (mailbox_id);
-        g_ptr_array_add (mailboxes, key);
+        duckdb_free (id);
+        g_ptr_array_add (keys, key);
     }
 
-    *out_mailboxes = g_steal_pointer (&mailboxes);
+    *out_keys = g_steal_pointer (&keys);
     return TRUE;
+}
+
+gboolean
+wyrebox_delivery_materializer_list_mailboxes (
+    WyreboxDeliveryMaterializer *self, GPtrArray **out_mailboxes,
+    GError **error)
+{
+    g_return_val_if_fail (WYREBOX_IS_DELIVERY_MATERIALIZER (self), FALSE);
+    g_return_val_if_fail (out_mailboxes != NULL, FALSE);
+    g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
+
+    return materializer_list_keys (self,
+               "SELECT account_id, mailbox_id FROM mailboxes "
+               "ORDER BY account_id, mailbox_id;", "mailbox", out_mailboxes,
+               error);
+}
+
+gboolean
+wyrebox_delivery_materializer_list_derived_views (
+    WyreboxDeliveryMaterializer *self, GPtrArray **out_views, GError **error)
+{
+    g_return_val_if_fail (WYREBOX_IS_DELIVERY_MATERIALIZER (self), FALSE);
+    g_return_val_if_fail (out_views != NULL, FALSE);
+    g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
+
+    return materializer_list_keys (self,
+               "SELECT account_id, view_id FROM derived_views "
+               "ORDER BY account_id, view_id;", "derived view", out_views,
+               error);
 }
 
 gboolean

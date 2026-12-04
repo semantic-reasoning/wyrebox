@@ -1188,6 +1188,43 @@ test_list_mailboxes_returns_every_row (Fixture *fixture,
     g_assert_cmpstr (key->mailbox_id, ==, "inbox-b");
 }
 
+static void
+test_list_derived_views_returns_every_row (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (WyreboxDaemonDeliveryMaterialization) materialization = NULL;
+    g_autoptr (GPtrArray) views = NULL;
+    g_autoptr (GError) error = NULL;
+    const WyreboxDeliveryMaterializerMailboxKey *key = NULL;
+
+    materialization = new_materialization (fixture, fixture->catalog_path);
+    g_assert_true (wyrebox_daemon_delivery_materialization_list_derived_views (
+            materialization, &views, &error));
+    g_assert_no_error (error);
+    g_assert_cmpuint (views->len, ==, 0);
+    g_clear_pointer (&views, g_ptr_array_unref);
+
+    exec_catalog_sql (fixture->catalog_path,
+        "INSERT INTO accounts (account_id) VALUES ('account-a'), "
+        "('account-b');");
+    exec_catalog_sql (fixture->catalog_path,
+        "INSERT INTO derived_views (view_id, account_id, imap_name, "
+        "definition_ref, is_selectable, is_visible) VALUES "
+        "('view-2', 'account-b', 'Two', 'wirelog:view-2', TRUE, TRUE), "
+        "('view-1', 'account-a', 'One', 'wirelog:view-1', TRUE, TRUE);");
+
+    g_assert_true (wyrebox_daemon_delivery_materialization_list_derived_views (
+            materialization, &views, &error));
+    g_assert_no_error (error);
+    g_assert_cmpuint (views->len, ==, 2);
+    key = g_ptr_array_index (views, 0);
+    g_assert_cmpstr (key->account_id, ==, "account-a");
+    g_assert_cmpstr (key->mailbox_id, ==, "view-1");
+    key = g_ptr_array_index (views, 1);
+    g_assert_cmpstr (key->account_id, ==, "account-b");
+    g_assert_cmpstr (key->mailbox_id, ==, "view-2");
+}
+
 int
 main (int argc, char **argv)
 {
@@ -1201,6 +1238,10 @@ main (int argc, char **argv)
     g_test_add ("/daemon/delivery-materialization/list-mailboxes",
         Fixture, NULL, (void (*)(Fixture *, gconstpointer)) fixture_set_up,
         test_list_mailboxes_returns_every_row,
+        (void (*)(Fixture *, gconstpointer)) fixture_tear_down);
+    g_test_add ("/daemon/delivery-materialization/list-derived-views",
+        Fixture, NULL, (void (*)(Fixture *, gconstpointer)) fixture_set_up,
+        test_list_derived_views_returns_every_row,
         (void (*)(Fixture *, gconstpointer)) fixture_tear_down);
 
     g_test_add ("/daemon/delivery-materialization/"

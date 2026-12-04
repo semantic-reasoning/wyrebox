@@ -751,6 +751,25 @@ wyrebox_daemon_delivery_materialization_list_mailboxes (
     return ok;
 }
 
+gboolean
+wyrebox_daemon_delivery_materialization_list_derived_views (
+    WyreboxDaemonDeliveryMaterialization *self, GPtrArray **out_views,
+    GError **error)
+{
+    gboolean ok = FALSE;
+
+    g_return_val_if_fail (WYREBOX_IS_DAEMON_DELIVERY_MATERIALIZATION (self),
+        FALSE);
+    g_return_val_if_fail (out_views != NULL, FALSE);
+
+    g_mutex_lock (&self->lock);
+    ok = wyrebox_delivery_materializer_list_derived_views (self->materializer,
+            out_views, error);
+    g_mutex_unlock (&self->lock);
+
+    return ok;
+}
+
 void
 wyrebox_daemon_delivery_materialization_stop (
     WyreboxDaemonDeliveryMaterialization *self)

@@ -79,8 +79,9 @@ gboolean wyrebox_daemon_mailbox_identity_mint_derived_view (
 /*
  * Startup adoption (ADR 0008 item 10): appends an identity for every
  * mailbox key that has none, so mailboxes created before identities existed
- * get one. The keys are every row of the catalog's mailboxes table, then,
- * in journal order up to the journal's durable end, the INBOX of each
+ * get one. The keys are every row of the catalog's mailboxes table, every
+ * row of its derived_views table, then, in journal order up to the
+ * journal's durable end, the INBOX of each
  * account named by a MessageDelivered record and the mailbox_id of each
  * MessageAppended record. INBOXes go through the same resolution as
  * wyrebox_daemon_mailbox_identity_mint_delivery_inbox(), so a fallback
@@ -90,8 +91,10 @@ gboolean wyrebox_daemon_mailbox_identity_mint_derived_view (
  * adoption appends nothing.
  *
  * Run it after the first catch-up and before anything else can append;
- * another catch-up then materializes the adopted identities. Derived views
- * are not adopted here.
+ * another catch-up then materializes the adopted identities. The first
+ * catch-up's refresh already gives configured views their identities, so
+ * adoption covers the views that were not refreshed, such as views removed
+ * from the configuration or views of held accounts.
  *
  * @out_adopted: (out) (optional): the number of identities appended.
  *
@@ -99,9 +102,9 @@ gboolean wyrebox_daemon_mailbox_identity_mint_derived_view (
  * account's INBOX is resolved at most once.
  *
  * Fails with G_IO_ERROR_INVALID_DATA for a key that can never have an
- * identity (an empty or non-UTF-8 account or mailbox id) and for an INBOX the
- * catalog cannot resolve consistently, and otherwise with the errors of the
- * catalog lookup, the journal reader, the payload decoders and
+ * identity (an empty or non-UTF-8 account, mailbox or view id) and for an
+ * INBOX the catalog cannot resolve consistently, and otherwise with the
+ * errors of the catalog lookup, the journal reader, the payload decoders and
  * wyrebox_mailbox_identity_minter_ensure(). Identities appended before a
  * failure stay durable.
  */

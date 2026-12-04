@@ -996,6 +996,141 @@ test_view_identity_append_failure_holds_refresh (Fixture *fixture,
     g_assert_cmpstr (state, ==, expected);
 }
 
+static void
+seed_derived_view (Fixture *fixture, const gchar *account_id,
+    const gchar *view_id, const gchar *imap_name)
+{
+    g_autofree gchar *sql = g_strdup_printf (
+        "INSERT OR IGNORE INTO accounts (account_id) VALUES ('%s');"
+        "INSERT INTO derived_views (view_id, account_id, imap_name, "
+        "definition_ref, is_selectable, is_visible) "
+        "VALUES ('%s', '%s', '%s', 'wirelog:%s', TRUE, TRUE);",
+        account_id, view_id, account_id, imap_name, view_id);
+
+    exec_catalog_sql (fixture->catalog_path, sql);
+}
+
+static void
+test_adoption_covers_derived_views (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autofree gchar *summary = NULL;
+    g_autofree gchar *again = NULL;
+
+    journal_append_unminted (fixture, "account-1", "sent-1");
+    fixture_close (fixture);
+    seed_derived_view (fixture, "account-3", "view-x", "View X");
+    fixture_open (fixture);
+
+    /* Catalog mailboxes, then catalog views, then journal keys. */
+    g_assert_cmpuint (adopt (fixture), ==, 2);
+    summary = journal_summary (fixture);
+    g_assert_cmpstr (summary, ==,
+        "A V:account-3:view-x:" GUID (1) " I:account-1:sent-1:" GUID (2));
+
+    fixture_close (fixture);
+    fixture_open (fixture);
+    g_assert_cmpuint (adopt (fixture), ==, 0);
+    again = journal_summary (fixture);
+    g_assert_cmpstr (again, ==, summary);
+}
+
+static void
+test_adoption_refuses_unusable_view (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (GError) error = NULL;
+
+    fixture_close (fixture);
+    seed_derived_view (fixture, "account-1", "", "Empty");
+    fixture_open (fixture);
+
+    g_assert_false (wyrebox_daemon_mailbox_identity_adopt (fixture->minter,
+        fixture->materialization, fixture->writer, fixture->journal_root,
+        NULL, &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+    g_assert_nonnull (strstr (error->message,
+        "derived view \"\" of account \"account-1\""));
+}
+
+static void
+test_adoption_covers_view_of_held_account (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (GError) error = NULL;
+    g_autofree gchar *summary = NULL;
+    g_autofree gchar *state = NULL;
+    g_autofree gchar *view_row = NULL;
+
+    /* The APPEND to a missing mailbox holds account-1, so no refresh runs. */
+    journal_append_unminted (fixture, "account-1", "sent-1");
+    fixture_close (fixture);
+    seed_derived_view (fixture, "account-1", "view-1", "View One");
+    fixture_open (fixture);
+    install_view_refresh (fixture);
+    wyrebox_daemon_delivery_materialization_queue_refresh (
+        fixture->materialization, "account-1");
+    g_test_expect_message (NULL, G_LOG_LEVEL_WARNING,
+        "delivery materialization held account account-1*");
+    catch_up (fixture);
+    g_test_assert_expected_messages ();
+
+    g_assert_cmpuint (adopt (fixture), ==, 2);
+    summary = journal_summary (fixture);
+    g_assert_cmpstr (summary, ==,
+        "A V:account-1:view-1:" GUID (1) " I:account-1:sent-1:" GUID (2));
+
+    /* Identity records apply although the account is still held. */
+    g_assert_true (wyrebox_daemon_delivery_materialization_catch_up (
+            fixture->materialization, &error));
+    g_assert_no_error (error);
+    g_assert_true (wyrebox_daemon_delivery_materialization_is_retry_pending (
+            fixture->materialization));
+    state = view_state (fixture);
+    view_row = g_strdup_printf ("identities[derived_view:view-1=%s@%"
+            G_GUINT64_FORMAT ":2 ", GUID (1), record_offset (fixture, 2));
+    g_assert_true (g_str_has_prefix (state, view_row));
+}
+
+static void
+test_refresh_mints_pre_upgrade_configured_view (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autofree gchar *summary = NULL;
+    g_autofree gchar *state = NULL;
+    g_autofree gchar *again = NULL;
+
+    /* A view row written before identities existed, still configured. */
+    fixture_close (fixture);
+    seed_derived_view (fixture, "account-1", "view-1", "View One");
+    fixture_open (fixture);
+    install_view_refresh (fixture);
+
+    /* As at startup: the first pass refreshes, then adoption runs. */
+    wyrebox_daemon_delivery_materialization_queue_refresh (
+        fixture->materialization, "account-1");
+    g_test_expect_message (NULL, G_LOG_LEVEL_MESSAGE,
+        "minted mailbox identity " GUID (1)
+        " for derived view view-1 of account-1");
+    catch_up (fixture);
+    g_test_assert_expected_messages ();
+    g_assert_cmpuint (adopt (fixture), ==, 0);
+    catch_up (fixture);
+
+    summary = journal_summary (fixture);
+    g_assert_cmpstr (summary, ==, "V:account-1:view-1:" GUID (1));
+    state = view_state (fixture);
+    g_assert_cmpstr (state, ==, "identities[derived_view:view-1=" GUID (1)
+        "@0:1] views[view-1] checkpoint[1]");
+
+    /* A restart appends nothing. */
+    fixture_close (fixture);
+    fixture_open (fixture);
+    g_assert_cmpuint (adopt (fixture), ==, 0);
+    again = journal_summary (fixture);
+    g_assert_cmpstr (again, ==, summary);
+}
+
 #define ADD_MINTING_TEST(path, func) \
         g_test_add ("/daemon/mailbox-identity-minting/" path, Fixture, NULL, \
             fixture_set_up, func, fixture_tear_down)
@@ -1029,6 +1164,14 @@ main (int argc, char **argv)
         test_adoption_refuses_unusable_account);
     ADD_MINTING_TEST ("failed-identity-append-is-temporary",
         test_failed_identity_append_is_temporary);
+    ADD_MINTING_TEST ("adoption-covers-derived-views",
+        test_adoption_covers_derived_views);
+    ADD_MINTING_TEST ("adoption-refuses-unusable-view",
+        test_adoption_refuses_unusable_view);
+    ADD_MINTING_TEST ("adoption-covers-view-of-held-account",
+        test_adoption_covers_view_of_held_account);
+    ADD_MINTING_TEST ("refresh-mints-pre-upgrade-configured-view",
+        test_refresh_mints_pre_upgrade_configured_view);
 
     ADD_MINTING_TEST ("view-identity-applied-by-refresh",
         test_view_identity_applied_by_refresh);

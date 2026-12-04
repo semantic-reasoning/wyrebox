@@ -103,6 +103,35 @@ typedef struct
     guint adopted;
 } Adoption;
 
+/*
+ * The minter refuses empty or non-UTF-8 keys as invalid arguments; at startup
+ * they are journal or catalog data that can never be adopted, so startup
+ * fails with EX_DATAERR rather than being retried. Both ids are non-NULL:
+ * catalog columns and decoded APPEND fields are required, and deliveries
+ * without an account are skipped earlier.
+ */
+static gboolean
+check_adoptable (const gchar *what, const gchar *account_id,
+    const gchar *id, GError **error)
+{
+    g_autofree gchar *id_text = NULL;
+    g_autofree gchar *account_text = NULL;
+
+    if (account_id[0] != '\0' && id[0] != '\0' &&
+        g_utf8_validate (account_id, -1, NULL) &&
+        g_utf8_validate (id, -1, NULL))
+        return TRUE;
+
+    id_text = g_strescape (id, NULL);
+    account_text = g_strescape (account_id, NULL);
+    g_set_error (error,
+        G_IO_ERROR,
+        G_IO_ERROR_INVALID_DATA,
+        "%s \"%s\" of account \"%s\" cannot be given a mailbox identity",
+        what, id_text, account_text);
+    return FALSE;
+}
+
 static gboolean
 adopt_mailbox (Adoption *adoption, const gchar *account_id,
     const gchar *mailbox_id, GError **error)
@@ -111,26 +140,8 @@ adopt_mailbox (Adoption *adoption, const gchar *account_id,
         wyrebox_delivery_materializer_inbox_fallback_id (account_id);
     gboolean appended = FALSE;
 
-    /*
-     * Both ids are non-NULL: catalog columns and decoded APPEND fields are
-     * required, and deliveries without an account are skipped earlier. The
-     * minter refuses empty or non-UTF-8 keys as invalid arguments; at startup
-     * they are journal or catalog data that can never be adopted, so startup
-     * fails with EX_DATAERR rather than being retried.
-     */
-    if (account_id[0] == '\0' || mailbox_id[0] == '\0' ||
-        !g_utf8_validate (account_id, -1, NULL) ||
-        !g_utf8_validate (mailbox_id, -1, NULL)) {
-        g_autofree gchar *mailbox_text = g_strescape (mailbox_id, NULL);
-        g_autofree gchar *account_text = g_strescape (account_id, NULL);
-
-        g_set_error (error,
-            G_IO_ERROR,
-            G_IO_ERROR_INVALID_DATA,
-            "mailbox \"%s\" of account \"%s\" cannot be given a mailbox "
-            "identity", mailbox_text, account_text);
+    if (!check_adoptable ("mailbox", account_id, mailbox_id, error))
         return FALSE;
-    }
 
     if (g_strcmp0 (mailbox_id, fallback_id) == 0) {
         if (g_hash_table_contains (adoption->inbox_accounts, account_id))
@@ -144,6 +155,23 @@ adopt_mailbox (Adoption *adoption, const gchar *account_id,
         &appended, NULL, error)) {
         return FALSE;
     }
+
+    if (appended)
+        adoption->adopted++;
+    return TRUE;
+}
+
+static gboolean
+adopt_derived_view (Adoption *adoption, const gchar *account_id,
+    const gchar *view_id, GError **error)
+{
+    gboolean appended = FALSE;
+
+    if (!check_adoptable ("derived view", account_id, view_id, error) ||
+        !wyrebox_mailbox_identity_minter_ensure (adoption->minter, account_id,
+        WYREBOX_MAILBOX_IDENTITY_NAMESPACE_DERIVED_VIEW, view_id, &appended,
+        NULL, error))
+        return FALSE;
 
     if (appended)
         adoption->adopted++;
@@ -192,6 +220,7 @@ wyrebox_daemon_mailbox_identity_adopt (WyreboxMailboxIdentityMinter *minter,
         g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
     Adoption adoption = { minter, materialization, inbox_accounts, 0 };
     g_autoptr (GPtrArray) mailboxes = NULL;
+    g_autoptr (GPtrArray) views = NULL;
     g_autoptr (WyreboxJournalReader) reader = NULL;
     guint64 durable_end = 0;
 
@@ -213,6 +242,18 @@ wyrebox_daemon_mailbox_identity_adopt (WyreboxMailboxIdentityMinter *minter,
             g_ptr_array_index (mailboxes, i);
 
         if (!adopt_mailbox (&adoption, key->account_id, key->mailbox_id,
+            error))
+            return FALSE;
+    }
+
+    if (!wyrebox_daemon_delivery_materialization_list_derived_views (
+            materialization, &views, error))
+        return FALSE;
+    for (guint i = 0; i < views->len; i++) {
+        const WyreboxDeliveryMaterializerMailboxKey *key =
+            g_ptr_array_index (views, i);
+
+        if (!adopt_derived_view (&adoption, key->account_id, key->mailbox_id,
             error))
             return FALSE;
     }
