@@ -1199,7 +1199,9 @@ wyrebox_schema_metadata_store_memory_apply_migration_operation
         || operation ==
         WYREBOX_SCHEMA_METADATA_STORE_MIGRATION_OPERATION_ADD_DERIVED_VIEW_REFRESH_STATE
         || operation ==
-        WYREBOX_SCHEMA_METADATA_STORE_MIGRATION_OPERATION_ADD_MAILBOX_MEMBERSHIP_JOURNAL_ITEM_AND_TOMBSTONES)
+        WYREBOX_SCHEMA_METADATA_STORE_MIGRATION_OPERATION_ADD_MAILBOX_MEMBERSHIP_JOURNAL_ITEM_AND_TOMBSTONES
+        || operation ==
+        WYREBOX_SCHEMA_METADATA_STORE_MIGRATION_OPERATION_ADD_MAILBOX_IDENTITIES)
 
 
         return TRUE;
@@ -1975,6 +1977,31 @@ duckdb_store_create_derived_view_refresh_state
                "account_id VARCHAR PRIMARY KEY,"
                "refresh_config_hash VARCHAR NOT NULL,"
                "refreshed_journal_sequence UBIGINT NOT NULL" ");", error);
+}
+
+/*
+ * Mailbox GUIDs minted by wyreboxd (ADR 0008), keyed like
+ * mailbox_uid_state. Rows are only inserted by journal replay of
+ * MailboxIdentityAssigned, first record per key wins, and a GUID is bound to
+ * at most one key.
+ */
+static gboolean
+duckdb_store_create_mailbox_identities (WyreboxSchemaMetadataStoreDuckdb *self,
+    GError **error)
+{
+    return duckdb_store_query (self,
+               "CREATE TABLE IF NOT EXISTS mailbox_identities ("
+               "account_id VARCHAR NOT NULL,"
+               "namespace_kind VARCHAR NOT NULL "
+               "CHECK(namespace_kind IN ('mailbox', 'derived_view')),"
+               "namespace_id VARCHAR NOT NULL,"
+               "mailbox_guid VARCHAR NOT NULL UNIQUE "
+               "CHECK(length(mailbox_guid) = 36),"
+               "journal_offset UBIGINT NOT NULL,"
+               "journal_sequence UBIGINT NOT NULL "
+               "CHECK(journal_sequence >= 1),"
+               "PRIMARY KEY(account_id, namespace_kind, namespace_id)" ");",
+               error);
 }
 
 static gboolean
@@ -2998,6 +3025,9 @@ wyrebox_schema_metadata_store_duckdb_apply_migration_operation
     case
         WYREBOX_SCHEMA_METADATA_STORE_MIGRATION_OPERATION_ADD_MAILBOX_MEMBERSHIP_JOURNAL_ITEM_AND_TOMBSTONES
         :
+    case
+        WYREBOX_SCHEMA_METADATA_STORE_MIGRATION_OPERATION_ADD_MAILBOX_IDENTITIES
+        :
         break;
     default:
         goto unsupported;
@@ -3052,7 +3082,10 @@ wyrebox_schema_metadata_store_duckdb_apply_migration_operation
         || (operation ==
         WYREBOX_SCHEMA_METADATA_STORE_MIGRATION_OPERATION_ADD_MAILBOX_MEMBERSHIP_JOURNAL_ITEM_AND_TOMBSTONES
         && duckdb_store_add_mailbox_membership_journal_item_and_tombstones (
-            duckdb_store, error))) ||
+            duckdb_store, error))
+        || (operation ==
+        WYREBOX_SCHEMA_METADATA_STORE_MIGRATION_OPERATION_ADD_MAILBOX_IDENTITIES
+        && duckdb_store_create_mailbox_identities (duckdb_store, error))) ||
         !duckdb_store_query (duckdb_store, "COMMIT;", error)) {
         duckdb_store_rollback_quietly (duckdb_store);
         return FALSE;
