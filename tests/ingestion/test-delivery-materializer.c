@@ -1,6 +1,7 @@
 #include "wyrebox-delivery-materializer.h"
 #include "wyrebox-delivery-projection.h"
 #include "wyrebox-duckdb-shared.h"
+#include "wyrebox-mailbox-identity-assigned-payload.h"
 #include "wyrebox-message-appended-payload.h"
 #include "wyrebox-schema-metadata-store.h"
 #include "wyrebox-schema-migration.h"
@@ -2954,6 +2955,194 @@ test_membership_change_conflicts_are_invalid_data (void)
     remove_catalog (path);
 }
 
+#define MATERIALIZER_GUID_A "01890a5d-ac96-774b-bcce-b302099a8057"
+#define MATERIALIZER_GUID_B "01890a5d-ac96-774b-8cce-b302099a8058"
+
+static gboolean
+apply_mailbox_identity (const gchar *path, const gchar *account_id,
+    WyreboxMailboxIdentityNamespaceKind kind, const gchar *namespace_id,
+    const gchar *guid, guint64 journal_offset, guint64 journal_sequence,
+    gboolean advance_checkpoint, GError **error)
+{
+    WyreboxMailboxIdentityAssignedPayload payload = {
+        .account_id = (char *)account_id,
+        .namespace_kind = kind,
+        .namespace_id = (char *)namespace_id,
+        .mailbox_guid = (char *)guid,
+    };
+    g_autoptr (WyreboxDeliveryMaterializer) materializer = NULL;
+
+    materializer = wyrebox_delivery_materializer_new_duckdb (path, error);
+    if (materializer == NULL)
+        return FALSE;
+
+    return
+        wyrebox_delivery_materializer_apply_mailbox_identity_assigned
+            (materializer, &payload, journal_offset, journal_sequence,
+            advance_checkpoint, error);
+}
+
+static gchar *
+mailbox_identities_state (const gchar *path)
+{
+    TestDuckdbFixture duckdb = { 0 };
+    gchar *state = NULL;
+
+    open_duckdb_fixture (path, &duckdb);
+    state = query_string (duckdb.connection,
+            "SELECT COALESCE(string_agg(account_id || '|' || namespace_kind "
+            "|| '|' || namespace_id || '|' || mailbox_guid || '|' || "
+            "journal_offset || ':' || journal_sequence, ';' "
+            "ORDER BY account_id, namespace_kind, namespace_id), '') "
+            "FROM mailbox_identities;");
+    close_duckdb_fixture (&duckdb);
+
+    return state;
+}
+
+static void
+assert_checkpoint_at (const gchar *path, guint64 offset, guint64 sequence)
+{
+    TestDuckdbFixture duckdb = { 0 };
+
+    open_duckdb_fixture (path, &duckdb);
+    assert_materialization_checkpoint (duckdb.connection, offset, sequence);
+    close_duckdb_fixture (&duckdb);
+}
+
+static void
+test_mailbox_identity_first_wins (void)
+{
+    g_autofree gchar *path = create_current_catalog_with_one_inbox_message ();
+    g_autofree gchar *state = NULL;
+    g_autoptr (GError) error = NULL;
+    static const gchar *expected =
+        "account-1|derived_view|projects|" MATERIALIZER_GUID_B "|40:3;"
+        "account-1|mailbox|inbox:account-1|" MATERIALIZER_GUID_A "|30:2";
+
+    g_assert_true (apply_mailbox_identity (path, "account-1",
+        WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX, "inbox:account-1",
+        MATERIALIZER_GUID_A, 30, 2, TRUE, &error));
+    g_assert_no_error (error);
+    g_assert_true (apply_mailbox_identity (path, "account-1",
+        WYREBOX_MAILBOX_IDENTITY_NAMESPACE_DERIVED_VIEW, "projects",
+        MATERIALIZER_GUID_B, 40, 3, TRUE, &error));
+    g_assert_no_error (error);
+    state = mailbox_identities_state (path);
+    g_assert_cmpstr (state, ==, expected);
+    assert_checkpoint_at (path, 40, 3);
+
+    /* Re-applying the first record changes nothing. */
+    g_assert_true (apply_mailbox_identity (path, "account-1",
+        WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX, "inbox:account-1",
+        MATERIALIZER_GUID_A, 30, 2, FALSE, &error));
+    g_assert_no_error (error);
+    /*
+     * A later record for an existing key keeps the first GUID, even with a
+     * GUID that is bound elsewhere, and still moves the checkpoint.
+     */
+    g_assert_true (apply_mailbox_identity (path, "account-1",
+        WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX, "inbox:account-1",
+        MATERIALIZER_GUID_B, 50, 4, TRUE, &error));
+    g_assert_no_error (error);
+    {
+        g_autofree gchar *after = mailbox_identities_state (path);
+
+        g_assert_cmpstr (after, ==, expected);
+    }
+    assert_checkpoint_at (path, 50, 4);
+
+    remove_catalog (path);
+}
+
+static void
+test_mailbox_identity_guid_clash_rolls_back (void)
+{
+    g_autofree gchar *path = create_current_catalog_with_one_inbox_message ();
+    g_autofree gchar *state = NULL;
+    g_autoptr (GError) error = NULL;
+
+    g_assert_true (apply_mailbox_identity (path, "account-1",
+        WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX, "inbox:account-1",
+        MATERIALIZER_GUID_A, 30, 2, TRUE, &error));
+    g_assert_no_error (error);
+
+    g_assert_false (apply_mailbox_identity (path, "account-2",
+        WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX, "inbox:account-2",
+        MATERIALIZER_GUID_A, 40, 3, TRUE, &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+    g_assert_nonnull (strstr (error->message, MATERIALIZER_GUID_A));
+    g_assert_nonnull (strstr (error->message, "already bound"));
+
+    state = mailbox_identities_state (path);
+    g_assert_cmpstr (state, ==,
+        "account-1|mailbox|inbox:account-1|" MATERIALIZER_GUID_A "|30:2");
+    assert_checkpoint_at (path, 30, 2);
+
+    remove_catalog (path);
+}
+
+static void
+test_mailbox_identity_without_checkpoint_keeps_checkpoint (void)
+{
+    g_autofree gchar *path = create_current_catalog_with_one_inbox_message ();
+    g_autoptr (GError) error = NULL;
+    TestDuckdbFixture duckdb = { 0 };
+
+    g_assert_true (apply_mailbox_identity (path, "account-1",
+        WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX, "inbox:account-1",
+        MATERIALIZER_GUID_A, 30, 2, FALSE, &error));
+    g_assert_no_error (error);
+
+    open_duckdb_fixture (path, &duckdb);
+    assert_table_count (duckdb.connection, "mailbox_identities", 1);
+    assert_materialization_checkpoint (duckdb.connection, 11, 1);
+    close_duckdb_fixture (&duckdb);
+
+    remove_catalog (path);
+}
+
+static void
+test_mailbox_identity_rejects_invalid_payload (void)
+{
+    g_autofree gchar *path = create_current_catalog_with_one_inbox_message ();
+    g_autofree gchar *state = NULL;
+    struct
+    {
+        const gchar *account_id;
+        WyreboxMailboxIdentityNamespaceKind kind;
+        const gchar *namespace_id;
+        const gchar *guid;
+        guint64 sequence;
+    } cases[] = {
+        {"", WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX, "inbox:account-1",
+         MATERIALIZER_GUID_A, 2},
+        {"account-1", WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX, "",
+         MATERIALIZER_GUID_A, 2},
+        {"account-1", (WyreboxMailboxIdentityNamespaceKind)0,
+         "inbox:account-1", MATERIALIZER_GUID_A, 2},
+        {"account-1", WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX,
+         "inbox:account-1", "01890A5D-AC96-774B-BCCE-B302099A8057", 2},
+        {"account-1", WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX,
+         "inbox:account-1", MATERIALIZER_GUID_A, 0},
+    };
+
+    for (gsize i = 0; i < G_N_ELEMENTS (cases); i++) {
+        g_autoptr (GError) error = NULL;
+
+        g_assert_false (apply_mailbox_identity (path, cases[i].account_id,
+            cases[i].kind, cases[i].namespace_id, cases[i].guid, 30,
+            cases[i].sequence, TRUE, &error));
+        g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+    }
+
+    state = mailbox_identities_state (path);
+    g_assert_cmpstr (state, ==, "");
+    assert_checkpoint_at (path, 11, 1);
+
+    remove_catalog (path);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -3098,6 +3287,16 @@ main (int argc, char **argv)
     g_test_add_func (
         "/ingestion/delivery-materializer/facts-extracted-without-checkpoint",
         test_facts_extracted_without_checkpoint_keeps_checkpoint);
+    g_test_add_func ("/ingestion/delivery-materializer/mailbox-identity/"
+        "first-wins", test_mailbox_identity_first_wins);
+    g_test_add_func ("/ingestion/delivery-materializer/mailbox-identity/"
+        "guid-clash-rolls-back", test_mailbox_identity_guid_clash_rolls_back);
+    g_test_add_func ("/ingestion/delivery-materializer/mailbox-identity/"
+        "without-checkpoint-keeps-checkpoint",
+        test_mailbox_identity_without_checkpoint_keeps_checkpoint);
+    g_test_add_func ("/ingestion/delivery-materializer/mailbox-identity/"
+        "rejects-invalid-payload",
+        test_mailbox_identity_rejects_invalid_payload);
     g_test_add_func ("/ingestion/delivery-materializer/membership-change",
         test_membership_change_restores_uid_state);
     g_test_add_func (

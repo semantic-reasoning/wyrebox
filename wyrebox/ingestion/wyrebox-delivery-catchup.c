@@ -383,6 +383,29 @@ wyrebox_delivery_catchup_materialize_account_inboxes_resumed (
         }
         run_start = run_end;
 
+        /*
+         * Identity records are applied before the held-account check, so a
+         * held account still gets its identities (ADR 0008). They never hold
+         * an account: a GUID clash or any other failure aborts the pass. The
+         * checkpoint only moves onto them when nothing is held. Like other
+         * mutations, an identity record ends the current delivery run, so a
+         * later hold in the same account starts after it.
+         */
+        if (first->mailbox_identity != NULL) {
+            if (!wyrebox_delivery_materializer_apply_mailbox_identity_assigned
+                    (materializer, first->mailbox_identity,
+                first->journal_offset, first->journal_sequence,
+                from_checkpoint && holds->len == 0, &run_error)) {
+                g_propagate_prefixed_error (error,
+                    g_steal_pointer (&run_error),
+                    "mailbox identity at offset %" G_GUINT64_FORMAT
+                    ", sequence %" G_GUINT64_FORMAT ": ",
+                    first->journal_offset, first->journal_sequence);
+                return FALSE;
+            }
+            continue;
+        }
+
         if (is_account_held (holds, first->account_identity))
             continue;
 

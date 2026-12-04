@@ -175,6 +175,35 @@ gboolean wyrebox_delivery_materializer_apply_facts_extracted (
     GError **error);
 
 /*
+ * Apply the MailboxIdentityAssigned record at @journal_offset/
+ * @journal_sequence to mailbox_identities, in one transaction. The checkpoint
+ * is moved forward to the record when @advance_checkpoint is TRUE, also when
+ * the record changes nothing.
+ *
+ * The first record for an (account, namespace kind, namespace id) key wins
+ * (ADR 0008): it inserts the GUID with its journal position. Later records for
+ * the same key, including re-applying the first, change nothing. A record for
+ * a new key whose GUID is already bound to another key is corruption and fails
+ * with G_IO_ERROR_INVALID_DATA. The applier never creates mailbox rows; an
+ * identity may precede its mailbox.
+ *
+ * An incomplete payload, an unknown namespace kind, a GUID that is not
+ * lowercase UUIDv7 text, a zero @journal_sequence, and DuckDB constraint
+ * violations also fail with G_IO_ERROR_INVALID_DATA. Other failures, such as
+ * DuckDB I/O or lock errors, use other codes. On failure nothing is
+ * committed.
+ *
+ * @payload: (transfer none): decoded MailboxIdentityAssigned payload.
+ */
+gboolean wyrebox_delivery_materializer_apply_mailbox_identity_assigned (
+    WyreboxDeliveryMaterializer *self,
+    const WyreboxMailboxIdentityAssignedPayload *payload,
+    guint64 journal_offset,
+    guint64 journal_sequence,
+    gboolean advance_checkpoint,
+    GError **error);
+
+/*
  * Apply the DerivedViewMembershipChanged record at
  * @journal_offset/@journal_sequence to derived_view_memberships and the
  * view's mailbox_uid_state, in one transaction. The checkpoint is moved

@@ -1,6 +1,7 @@
 #include "wyrebox-daemon-fact-mutation-request.h"
 #include "wyrebox-delivery-catchup.h"
 #include "wyrebox-delivery-materializer.h"
+#include "wyrebox-delivery-replay-validator.h"
 #include "wyrebox-derived-view-membership-changed-payload.h"
 #include "wyrebox-eml-ingestor.h"
 #include "wyrebox-facts-extracted-payload.h"
@@ -8,6 +9,7 @@
 #include "wyrebox-journal-reader.h"
 #include "wyrebox-journal-writer.h"
 #include "wyrebox-local-object-store.h"
+#include "wyrebox-mailbox-identity-assigned-payload.h"
 #include "wyrebox-memberships-copied-payload.h"
 #include "wyrebox-message-appended-payload.h"
 #include "wyrebox-message-delivered-payload.h"
@@ -224,6 +226,7 @@ assert_unmaterialized_state (const gchar *catalog_path)
     assert_table_count (duckdb.connection, "mailboxes", 0);
     assert_table_count (duckdb.connection, "mailbox_uid_state", 0);
     assert_table_count (duckdb.connection, "materialization_checkpoint", 0);
+    assert_table_count (duckdb.connection, "mailbox_identities", 0);
     close_duckdb_fixture (&duckdb);
 }
 
@@ -278,6 +281,12 @@ create_bootstrap_catalog (void)
             store,
             WYREBOX_SCHEMA_METADATA_STORE_MIGRATION_OPERATION_ADD_MESSAGE_FACT_EXTRACTIONS,
             9, wyrebox_schema_migration_get_current_schema_version (), &error));
+    g_assert_no_error (error);
+    g_assert_true (wyrebox_schema_metadata_store_apply_migration_operation (
+            store,
+            WYREBOX_SCHEMA_METADATA_STORE_MIGRATION_OPERATION_ADD_MAILBOX_IDENTITIES,
+            12, wyrebox_schema_migration_get_current_schema_version (),
+            &error));
     g_assert_no_error (error);
 
     return g_steal_pointer (&path);
@@ -2864,10 +2873,506 @@ test_account_catchup_unknown_flag_target_holds_account (void)
             (void (*)(InterleavedFixture *, gconstpointer)) \
             interleaved_fixture_tear_down)
 
+#define GUID_A "01890a5d-ac96-774b-bcce-b302099a8057"
+#define GUID_B "01890a5d-ac96-774b-8cce-b302099a8058"
+#define GUID_C "01890a5d-ac96-774b-9cce-b302099a8059"
+
+static JournalPosition
+append_raw_identity (WyreboxJournalWriter *writer, GBytes *bytes)
+{
+    g_autoptr (GError) error = NULL;
+    JournalPosition position = { 0 };
+
+    g_assert_true (wyrebox_journal_writer_append (writer,
+        WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED, bytes,
+        &position.journal_offset, &position.journal_sequence, &error));
+    g_assert_no_error (error);
+    return position;
+}
+
+static JournalPosition
+append_mailbox_identity (WyreboxJournalWriter *writer,
+    const gchar *account_id, WyreboxMailboxIdentityNamespaceKind kind,
+    const gchar *namespace_id, const gchar *guid)
+{
+    WyreboxMailboxIdentityAssignedPayload payload = {
+        .account_id = (char *)account_id,
+        .namespace_kind = kind,
+        .namespace_id = (char *)namespace_id,
+        .mailbox_guid = (char *)guid,
+    };
+    g_autoptr (GError) error = NULL;
+    g_autoptr (GBytes) bytes = NULL;
+
+    bytes = wyrebox_mailbox_identity_assigned_payload_encode (&payload,
+            &error);
+    g_assert_no_error (error);
+    return append_raw_identity (writer, bytes);
+}
+
+static gchar *
+identity_rows (const gchar *catalog_path)
+{
+    TestDuckdbFixture duckdb = { 0 };
+    gchar *rows = NULL;
+
+    open_duckdb_fixture (catalog_path, &duckdb);
+    rows = query_string (duckdb.connection,
+            "SELECT COALESCE(string_agg(account_id || ' ' || namespace_kind "
+            "|| ' ' || namespace_id || ' ' || mailbox_guid || '@' || "
+            "journal_offset || ':' || journal_sequence, '; ' "
+            "ORDER BY account_id, namespace_kind, namespace_id), '') "
+            "FROM mailbox_identities;");
+    close_duckdb_fixture (&duckdb);
+    return rows;
+}
+
+static gchar *
+expected_identity_row (const gchar *account_id, const gchar *kind,
+    const gchar *namespace_id, const gchar *guid, JournalPosition position)
+{
+    return g_strdup_printf ("%s %s %s %s@%" G_GUINT64_FORMAT ":%"
+               G_GUINT64_FORMAT, account_id, kind, namespace_id, guid,
+               position.journal_offset, position.journal_sequence);
+}
+
+static guint64
+catalog_checkpoint_count (const gchar *catalog_path)
+{
+    TestDuckdbFixture duckdb = { 0 };
+    guint64 count = 0;
+
+    open_duckdb_fixture (catalog_path, &duckdb);
+    count = query_uint64 (duckdb.connection,
+            "SELECT COUNT(*) FROM materialization_checkpoint;");
+    close_duckdb_fixture (&duckdb);
+    return count;
+}
+
+/*
+ * Identity records are applied before the held-account check: a held account
+ * still receives its identity, the checkpoint does not pass the hold, and a
+ * rebuild from an empty catalog converges to the same rows.
+ */
+static void
+test_account_catchup_identity_applies_to_held_account (InterleavedFixture
+    *fixture, gconstpointer user_data)
+{
+    g_auto (WyreboxDeliveryCatchupReport) held = { 0 };
+    g_auto (WyreboxDeliveryCatchupReport) again = { 0 };
+    g_auto (WyreboxDeliveryCatchupReport) recovered = { 0 };
+    g_auto (WyreboxDeliveryCatchupReport) rebuilt = { 0 };
+    g_auto (WyreboxDeliveryCatchupReport) identity_only = { 0 };
+    g_autofree gchar *rebuilt_path = create_bootstrap_catalog ();
+    g_autofree gchar *rows = NULL;
+    g_autofree gchar *rows_again = NULL;
+    g_autofree gchar *rows_recovered = NULL;
+    g_autofree gchar *rebuilt_rows = NULL;
+    g_autofree gchar *expected = NULL;
+    g_autofree gchar *row_a = NULL;
+    g_autofree gchar *row_b = NULL;
+    g_autofree gchar *row_c = NULL;
+    g_autoptr (GError) error = NULL;
+    JournalPosition b_identity = { 0 };
+    JournalPosition a_identity = { 0 };
+    JournalPosition c_identity = { 0 };
+
+    b_identity = append_mailbox_identity (fixture->writer, "account-b",
+            WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX, "inbox-b", GUID_B);
+    a_identity = append_mailbox_identity (fixture->writer, "account-a",
+            WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX, "inbox:account-a",
+            GUID_A);
+    row_a = expected_identity_row ("account-a", "mailbox", "inbox:account-a",
+            GUID_A, a_identity);
+    row_b = expected_identity_row ("account-b", "mailbox", "inbox-b", GUID_B,
+            b_identity);
+    expected = g_strdup_printf ("%s; %s", row_a, row_b);
+
+    g_assert_true (run_isolated_catchup (fixture->catalog_path,
+        fixture->object_root, fixture->journal_root, &held, &error));
+    g_assert_no_error (error);
+    assert_single_hold (&held, "account-b", &fixture->b1);
+    g_assert_cmpuint (held.records_scanned, ==, 7);
+    assert_catalog_checkpoint (fixture->catalog_path, &fixture->a1);
+    rows = identity_rows (fixture->catalog_path);
+    g_assert_cmpstr (rows, ==, expected);
+
+    /* A held pass applies identities again as no-ops. */
+    g_assert_true (run_isolated_catchup (fixture->catalog_path,
+        fixture->object_root, fixture->journal_root, &again, &error));
+    g_assert_no_error (error);
+    assert_single_hold (&again, "account-b", &fixture->b1);
+    rows_again = identity_rows (fixture->catalog_path);
+    g_assert_cmpstr (rows_again, ==, expected);
+
+    /* Clearing the hold lets the checkpoint pass both identity records. */
+    make_account_b_inbox_selectable_in (fixture->catalog_path);
+    g_assert_true (run_isolated_catchup (fixture->catalog_path,
+        fixture->object_root, fixture->journal_root, &recovered, &error));
+    g_assert_no_error (error);
+    g_assert_cmpuint (recovered.holds->len, ==, 0);
+    assert_catalog_checkpoint_at (fixture->catalog_path, a_identity);
+    rows_recovered = identity_rows (fixture->catalog_path);
+    g_assert_cmpstr (rows_recovered, ==, expected);
+
+    seed_account_b_inbox (rebuilt_path, TRUE);
+    g_assert_true (run_isolated_catchup (rebuilt_path, fixture->object_root,
+        fixture->journal_root, &rebuilt, &error));
+    g_assert_no_error (error);
+    g_assert_cmpuint (rebuilt.holds->len, ==, 0);
+    rebuilt_rows = identity_rows (rebuilt_path);
+    g_assert_cmpstr (rebuilt_rows, ==, expected);
+    assert_catalog_checkpoint_at (rebuilt_path, a_identity);
+
+    /* An identity-only pass materializes no account. */
+    c_identity = append_mailbox_identity (fixture->writer, "account-a",
+            WYREBOX_MAILBOX_IDENTITY_NAMESPACE_DERIVED_VIEW, "view-projects",
+            GUID_C);
+    g_assert_true (run_isolated_catchup (fixture->catalog_path,
+        fixture->object_root, fixture->journal_root, &identity_only, &error));
+    g_assert_no_error (error);
+    g_assert_cmpuint (identity_only.records_scanned, ==, 1);
+    g_assert_cmpuint (identity_only.holds->len, ==, 0);
+    assert_materialized_accounts (&identity_only, NULL);
+    assert_catalog_checkpoint_at (fixture->catalog_path, c_identity);
+    row_c = expected_identity_row ("account-a", "derived_view",
+            "view-projects", GUID_C, c_identity);
+    g_clear_pointer (&rows, g_free);
+    g_clear_pointer (&expected, g_free);
+    rows = identity_rows (fixture->catalog_path);
+    expected = g_strdup_printf ("%s; %s; %s", row_c, row_a, row_b);
+    g_assert_cmpstr (rows, ==, expected);
+
+    remove_catalog (rebuilt_path);
+}
+
+/* A resumed pass after the checkpoint applies identities without moving it. */
+static void
+test_account_catchup_identity_resume_keeps_checkpoint (InterleavedFixture
+    *fixture, gconstpointer user_data)
+{
+    g_auto (WyreboxDeliveryCatchupReport) full = { 0 };
+    g_auto (WyreboxDeliveryCatchupReport) resumed = { 0 };
+    g_autofree gchar *rows = NULL;
+    g_autofree gchar *expected = NULL;
+    g_autoptr (GError) error = NULL;
+    JournalPosition a_identity = { 0 };
+
+    g_assert_true (run_isolated_catchup (fixture->catalog_path,
+        fixture->object_root, fixture->journal_root, &full, &error));
+    g_assert_no_error (error);
+    assert_single_hold (&full, "account-b", &fixture->b1);
+
+    a_identity = append_mailbox_identity (fixture->writer, "account-a",
+            WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX, "inbox:account-a",
+            GUID_A);
+    g_assert_true (run_resumed_catchup (fixture->catalog_path,
+        fixture->object_root, fixture->journal_root, &full.scanned_through,
+        full.holds, &resumed, &error));
+    g_assert_no_error (error);
+    g_assert_cmpuint (resumed.records_scanned, ==, 1);
+    assert_single_hold (&resumed, "account-b", &fixture->b1);
+    assert_catalog_checkpoint (fixture->catalog_path, &fixture->a1);
+    rows = identity_rows (fixture->catalog_path);
+    expected = expected_identity_row ("account-a", "mailbox",
+            "inbox:account-a", GUID_A, a_identity);
+    g_assert_cmpstr (rows, ==, expected);
+}
+
+typedef struct
+{
+    gchar *object_root;
+    gchar *journal_root;
+    gchar *catalog_path;
+    WyreboxLocalObjectStore *object_store;
+    WyreboxJournalWriter *writer;
+    WyreboxEmlIngestor *ingestor;
+} IdentityFixture;
+
+static void
+identity_fixture_set_up (IdentityFixture *fixture)
+{
+    fixture->object_root =
+        g_dir_make_tmp ("wyrebox-delivery-catchup-objects-XXXXXX", NULL);
+    fixture->journal_root =
+        g_dir_make_tmp ("wyrebox-delivery-catchup-journal-XXXXXX", NULL);
+    fixture->catalog_path = create_bootstrap_catalog ();
+    fixture->ingestor = create_ingestor (fixture->object_root,
+            fixture->journal_root, &fixture->object_store, &fixture->writer);
+}
+
+static void
+identity_fixture_tear_down (IdentityFixture *fixture)
+{
+    g_clear_object (&fixture->ingestor);
+    g_clear_object (&fixture->writer);
+    g_clear_object (&fixture->object_store);
+    remove_tree (fixture->object_root);
+    remove_tree (fixture->journal_root);
+    remove_catalog (fixture->catalog_path);
+    g_clear_pointer (&fixture->object_root, g_free);
+    g_clear_pointer (&fixture->journal_root, g_free);
+    g_clear_pointer (&fixture->catalog_path, g_free);
+}
+
+/* The first record for a key wins; later ones still move the checkpoint. */
+static void
+test_account_catchup_identity_duplicate_key_keeps_first (IdentityFixture
+    *fixture, gconstpointer user_data)
+{
+    g_autofree gchar *rows = NULL;
+    g_autofree gchar *rows_again = NULL;
+    g_autofree gchar *expected = NULL;
+    g_autoptr (GError) error = NULL;
+    JournalPosition first = { 0 };
+    JournalPosition second = { 0 };
+
+    first = append_mailbox_identity (fixture->writer, "account-a",
+            WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX, "inbox:account-a",
+            GUID_A);
+    second = append_mailbox_identity (fixture->writer, "account-a",
+            WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX, "inbox:account-a",
+            GUID_B);
+
+    for (guint pass = 0; pass < 2; pass++) {
+        g_auto (WyreboxDeliveryCatchupReport) report = { 0 };
+
+        g_assert_true (run_isolated_catchup (fixture->catalog_path,
+            fixture->object_root, fixture->journal_root, &report, &error));
+        g_assert_no_error (error);
+        g_assert_cmpuint (report.holds->len, ==, 0);
+        assert_materialized_accounts (&report, NULL);
+        assert_catalog_checkpoint_at (fixture->catalog_path, second);
+        g_clear_pointer (&rows_again, g_free);
+        rows_again = identity_rows (fixture->catalog_path);
+        if (pass == 0)
+            rows = g_strdup (rows_again);
+    }
+
+    expected = expected_identity_row ("account-a", "mailbox",
+            "inbox:account-a", GUID_A, first);
+    g_assert_cmpstr (rows, ==, expected);
+    g_assert_cmpstr (rows_again, ==, expected);
+}
+
+/* A GUID bound to another key is corruption: the pass fails, nothing holds. */
+static void
+test_account_catchup_identity_guid_clash_fails (IdentityFixture *fixture,
+    gconstpointer user_data)
+{
+    g_auto (WyreboxDeliveryCatchupReport) report = { 0 };
+    g_autofree gchar *rows = NULL;
+    g_autofree gchar *expected = NULL;
+    g_autoptr (GError) error = NULL;
+    JournalPosition first = { 0 };
+
+    first = append_mailbox_identity (fixture->writer, "account-a",
+            WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX, "inbox:account-a",
+            GUID_A);
+    append_mailbox_identity (fixture->writer, "account-b",
+        WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX, "inbox:account-b", GUID_A);
+
+    g_assert_false (run_isolated_catchup (fixture->catalog_path,
+        fixture->object_root, fixture->journal_root, &report, &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+    g_assert_nonnull (strstr (error->message, GUID_A));
+    g_assert_nonnull (strstr (error->message, "already bound"));
+    g_assert_null (report.holds);
+
+    rows = identity_rows (fixture->catalog_path);
+    expected = expected_identity_row ("account-a", "mailbox",
+            "inbox:account-a", GUID_A, first);
+    g_assert_cmpstr (rows, ==, expected);
+    assert_catalog_checkpoint_at (fixture->catalog_path, first);
+}
+
+/* An undecodable identity record is corruption, not a hold. */
+static void
+test_account_catchup_identity_undecodable_fails (IdentityFixture *fixture,
+    gconstpointer user_data)
+{
+    g_auto (WyreboxDeliveryCatchupReport) report = { 0 };
+    g_autoptr (GBytes) garbage = g_bytes_new_static ("garbage", 7);
+    g_autoptr (GError) error = NULL;
+
+    append_raw_identity (fixture->writer, garbage);
+
+    g_assert_false (run_isolated_catchup (fixture->catalog_path,
+        fixture->object_root, fixture->journal_root, &report, &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+    g_assert_null (report.holds);
+    assert_unmaterialized_state (fixture->catalog_path);
+    g_assert_cmpuint (catalog_checkpoint_count (fixture->catalog_path), ==, 0);
+}
+
+/* Delivery state that does not depend on journal offsets. */
+static gchar *
+delivery_state_rows (const gchar *catalog_path)
+{
+    TestDuckdbFixture duckdb = { 0 };
+    gchar *rows = NULL;
+
+    open_duckdb_fixture (catalog_path, &duckdb);
+    rows = query_string (duckdb.connection,
+            "SELECT 'members [' || COALESCE((SELECT string_agg("
+            "mm.account_id || ' ' || mm.mailbox_id || ':' || mm.uid || '=' || "
+            "msg.object_id || '/' || mm.is_visible, '; ' "
+            "ORDER BY mm.mailbox_id, mm.uid) FROM mailbox_memberships mm "
+            "JOIN messages msg ON msg.message_id = mm.message_id), '') || "
+            "'] mailboxes [' || COALESCE((SELECT string_agg(account_id || ' ' "
+            "|| mailbox_id || ' ' || imap_name, '; ' ORDER BY mailbox_id) "
+            "FROM mailboxes), '') || '] uids [' || COALESCE((SELECT "
+            "string_agg(namespace_kind || ' ' || namespace_id || ' ' || "
+            "uidnext || '/' || uidvalidity, '; ' ORDER BY namespace_id) "
+            "FROM mailbox_uid_state), '') || '] messages ' || "
+            "(SELECT COUNT(*) FROM messages);");
+    close_duckdb_fixture (&duckdb);
+    return rows;
+}
+
+static void
+assert_replay_validates (const gchar *object_root, const gchar *journal_root)
+{
+    g_autoptr (GError) error = NULL;
+    g_autoptr (WyreboxJournalReader) reader = NULL;
+    g_autoptr (WyreboxLocalObjectStore) store = NULL;
+    g_autoptr (WyreboxDeliveryReplayValidator) validator = NULL;
+
+    reader = wyrebox_journal_reader_new (journal_root, &error);
+    g_assert_no_error (error);
+    store = wyrebox_local_object_store_new (object_root, &error);
+    g_assert_no_error (error);
+    validator = wyrebox_delivery_replay_validator_new (reader, store);
+    g_assert_true (wyrebox_delivery_replay_validator_validate_all (validator,
+        &error));
+    g_assert_no_error (error);
+}
+
+/*
+ * An identity record between two deliveries leaves the same delivery state
+ * as a journal without it, and the checkpoint moves past it.
+ */
+static void
+test_account_catchup_identity_between_deliveries (IdentityFixture *fixture,
+    gconstpointer user_data)
+{
+    g_auto (WyreboxEmlIngestResult) d1 = { 0 };
+    g_auto (WyreboxEmlIngestResult) d2 = { 0 };
+    g_auto (WyreboxEmlIngestResult) twin_d1 = { 0 };
+    g_auto (WyreboxEmlIngestResult) twin_d2 = { 0 };
+    g_auto (WyreboxDeliveryCatchupReport) first = { 0 };
+    g_auto (WyreboxDeliveryCatchupReport) second = { 0 };
+    g_auto (WyreboxDeliveryCatchupReport) rebuilt = { 0 };
+    g_auto (WyreboxDeliveryCatchupReport) twin = { 0 };
+    g_autofree gchar *rebuilt_path = create_bootstrap_catalog ();
+    g_autofree gchar *rows = NULL;
+    g_autofree gchar *rebuilt_rows = NULL;
+    g_autofree gchar *twin_rows = NULL;
+    g_autofree gchar *identity = NULL;
+    g_autofree gchar *expected_identity = NULL;
+    IdentityFixture twin_fixture = { 0 };
+    g_autoptr (GError) error = NULL;
+    JournalPosition between = { 0 };
+
+    ingest_delivery_fixture (fixture->ingestor, "simple-crlf.eml",
+        "delivery-1", "account-a", &d1);
+    between = append_mailbox_identity (fixture->writer, "account-a",
+            WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX, "inbox:account-a",
+            GUID_A);
+
+    /* With the identity as the last record the checkpoint sits on it. */
+    g_assert_true (run_isolated_catchup (fixture->catalog_path,
+        fixture->object_root, fixture->journal_root, &first, &error));
+    g_assert_no_error (error);
+    g_assert_cmpuint (first.records_scanned, ==, 2);
+    assert_materialized_accounts (&first, "account-a", NULL);
+    assert_catalog_checkpoint_at (fixture->catalog_path, between);
+
+    ingest_delivery_fixture (fixture->ingestor, "html-message.eml",
+        "delivery-2", "account-a", &d2);
+    g_assert_true (run_isolated_catchup (fixture->catalog_path,
+        fixture->object_root, fixture->journal_root, &second, &error));
+    g_assert_no_error (error);
+    g_assert_cmpuint (second.records_scanned, ==, 1);
+    g_assert_cmpuint (second.holds->len, ==, 0);
+    assert_catalog_checkpoint (fixture->catalog_path, &d2);
+    g_assert_cmpuint (account_inbox_uid (fixture->catalog_path, "account-a",
+        &d1), ==, 1);
+    g_assert_cmpuint (account_inbox_uid (fixture->catalog_path, "account-a",
+        &d2), ==, 2);
+    g_assert_cmpuint (account_inbox_uidnext (fixture->catalog_path,
+        "account-a"), ==, 3);
+
+    g_assert_true (run_isolated_catchup (rebuilt_path, fixture->object_root,
+        fixture->journal_root, &rebuilt, &error));
+    g_assert_no_error (error);
+    g_assert_cmpuint (rebuilt.records_scanned, ==, 3);
+    g_assert_cmpuint (rebuilt.holds->len, ==, 0);
+    assert_catalog_checkpoint (rebuilt_path, &d2);
+
+    identity_fixture_set_up (&twin_fixture);
+    ingest_delivery_fixture (twin_fixture.ingestor, "simple-crlf.eml",
+        "delivery-1", "account-a", &twin_d1);
+    ingest_delivery_fixture (twin_fixture.ingestor, "html-message.eml",
+        "delivery-2", "account-a", &twin_d2);
+    g_assert_true (run_isolated_catchup (twin_fixture.catalog_path,
+        twin_fixture.object_root, twin_fixture.journal_root, &twin, &error));
+    g_assert_no_error (error);
+
+    rows = delivery_state_rows (fixture->catalog_path);
+    rebuilt_rows = delivery_state_rows (rebuilt_path);
+    twin_rows = delivery_state_rows (twin_fixture.catalog_path);
+    g_assert_cmpstr (rows, ==, twin_rows);
+    g_assert_cmpstr (rebuilt_rows, ==, twin_rows);
+
+    identity = identity_rows (rebuilt_path);
+    expected_identity = expected_identity_row ("account-a", "mailbox",
+            "inbox:account-a", GUID_A, between);
+    g_assert_cmpstr (identity, ==, expected_identity);
+
+    assert_replay_validates (fixture->object_root, fixture->journal_root);
+
+    identity_fixture_tear_down (&twin_fixture);
+    remove_catalog (rebuilt_path);
+}
+
 int
 main (int argc, char **argv)
 {
     g_test_init (&argc, &argv, NULL);
+
+    g_test_add (
+        "/ingestion/delivery-catchup/accounts/identity-applies-to-held-account",
+        InterleavedFixture, NULL,
+        (void (*)(InterleavedFixture *, gconstpointer))
+        interleaved_fixture_set_up,
+        test_account_catchup_identity_applies_to_held_account,
+        (void (*)(InterleavedFixture *, gconstpointer))
+        interleaved_fixture_tear_down);
+    g_test_add (
+        "/ingestion/delivery-catchup/accounts/identity-resume-keeps-checkpoint",
+        InterleavedFixture, NULL,
+        (void (*)(InterleavedFixture *, gconstpointer))
+        interleaved_fixture_set_up,
+        test_account_catchup_identity_resume_keeps_checkpoint,
+        (void (*)(InterleavedFixture *, gconstpointer))
+        interleaved_fixture_tear_down);
+#define ADD_IDENTITY_TEST(name, func) \
+        g_test_add ("/ingestion/delivery-catchup/accounts/" name, \
+            IdentityFixture, NULL, \
+            (void (*)(IdentityFixture *, gconstpointer)) \
+            identity_fixture_set_up, func, \
+            (void (*)(IdentityFixture *, gconstpointer)) \
+            identity_fixture_tear_down)
+    ADD_IDENTITY_TEST ("identity-duplicate-key-keeps-first",
+        test_account_catchup_identity_duplicate_key_keeps_first);
+    ADD_IDENTITY_TEST ("identity-guid-clash-fails",
+        test_account_catchup_identity_guid_clash_fails);
+    ADD_IDENTITY_TEST ("identity-undecodable-fails",
+        test_account_catchup_identity_undecodable_fails);
+    ADD_IDENTITY_TEST ("identity-between-deliveries",
+        test_account_catchup_identity_between_deliveries);
+#undef ADD_IDENTITY_TEST
 
     g_test_add (
         "/ingestion/delivery-catchup/accounts/flag-changes-follow-holds",

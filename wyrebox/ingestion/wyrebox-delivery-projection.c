@@ -113,6 +113,11 @@ wyrebox_delivery_projection_record_clear (WyreboxDeliveryProjectionRecord
         wyrebox_message_appended_payload_clear (record->message_appended);
         g_clear_pointer (&record->message_appended, g_free);
     }
+    if (record->mailbox_identity != NULL) {
+        wyrebox_mailbox_identity_assigned_payload_clear
+            (record->mailbox_identity);
+        g_clear_pointer (&record->mailbox_identity, g_free);
+    }
 }
 
 void
@@ -331,6 +336,35 @@ append_memberships_expunged_record (WyreboxDeliveryProjectionList
 }
 
 static gboolean
+append_mailbox_identity_record (WyreboxDeliveryProjectionList
+    *out_projection, WyreboxJournalRecord *record, GError **error)
+{
+    g_autoptr (GError) local_error = NULL;
+    WyreboxDeliveryProjectionRecord *entry = NULL;
+    WyreboxMailboxIdentityAssignedPayload *payload =
+        g_new0 (WyreboxMailboxIdentityAssignedPayload, 1);
+
+    if (!wyrebox_mailbox_identity_assigned_payload_decode (record->payload,
+        payload, &local_error)) {
+        g_free (payload);
+        g_set_error (error,
+            G_IO_ERROR,
+            G_IO_ERROR_INVALID_DATA,
+            "failed to decode MailboxIdentityAssigned payload at sequence %"
+            G_GUINT64_FORMAT ": %s", record->sequence, local_error->message);
+        return FALSE;
+    }
+
+    entry = g_new0 (WyreboxDeliveryProjectionRecord, 1);
+    entry->journal_offset = record->offset;
+    entry->journal_sequence = record->sequence;
+    entry->account_identity = g_strdup (payload->account_id);
+    entry->mailbox_identity = payload;
+    g_ptr_array_add (out_projection->records, entry);
+    return TRUE;
+}
+
+static gboolean
 append_memberships_copied_record (WyreboxDeliveryProjectionList
     *out_projection, WyreboxJournalRecord *record, gboolean is_move,
     GError **error)
@@ -419,7 +453,8 @@ wyrebox_delivery_projection_record_is_delivery (const
            record->membership_change == NULL &&
            record->memberships_expunged == NULL &&
            record->memberships_copied == NULL &&
-           record->message_appended == NULL;
+           record->message_appended == NULL &&
+           record->mailbox_identity == NULL;
 }
 
 gboolean
@@ -586,6 +621,17 @@ projection_replay (WyreboxDeliveryProjection *self,
         if (include_mutations &&
             record.event_type == WYREBOX_JOURNAL_EVENT_MESSAGE_APPENDED) {
             if (!append_message_appended_record (out_projection, &record,
+                error)) {
+                wyrebox_delivery_projection_list_clear (out_projection);
+                return FALSE;
+            }
+            continue;
+        }
+
+        if (include_mutations &&
+            record.event_type ==
+            WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED) {
+            if (!append_mailbox_identity_record (out_projection, &record,
                 error)) {
                 wyrebox_delivery_projection_list_clear (out_projection);
                 return FALSE;
