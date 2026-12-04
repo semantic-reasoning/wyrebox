@@ -100,27 +100,40 @@ that the storage ID is the only UUIDv7 that `wyreboxd` generates.
    `mailbox_guid` as `NOT NULL UNIQUE`, and records the journal offset and
    sequence of the identity record. A row exists only once an identity was
    minted, so no in-place backfill or `mailboxes` / `derived_views` rebuild is
-   needed. `mailbox_id` and the `inbox:<account>` spelling do not change,
+   needed. Catch-up replay writes the row; derived-view refresh also writes
+   the identical row early, as item 9 describes, and nothing else writes the
+   table. `mailbox_id` and the `inbox:<account>` spelling do not change,
    because committed journal records reference them. Schema version 13 adds
    only this table and preserves the checkpoint.
 
 8. **Replay is first-wins and independent of holds.** Identity records are
    applied in journal order, before the held-account check, and are
    idempotent. A later record for an existing key is ignored, as for
-   `FactsExtracted`. A record whose key is absent but whose GUID is already
-   bound to another key is corruption and fails with
-   `G_IO_ERROR_INVALID_DATA`; it is never silently dropped. A decode failure
-   is corruption, not a business hold. Identity records never hold an account,
-   so they do not change the checkpoint invariant of ADR 0003.
+   `FactsExtracted`. A row that derived-view refresh wrote early (item 9) is
+   the row replay would write, so replay finds the key present and writes
+   nothing; the checkpoint moves as for any other identity record. A record
+   whose key is absent but whose GUID is already bound to another key is
+   corruption and fails with `G_IO_ERROR_INVALID_DATA`; it is never silently
+   dropped. A decode failure is corruption, not a business hold. Identity
+   records never hold an account, so they do not change the checkpoint
+   invariant of ADR 0003.
 
 9. **Identity becomes visible before the mailbox does.** Startup order is
    replay and catch-up, adoption, then another catch-up pass that applies the
    adopted identities, then the socket opens; if that pass fails, startup
    fails. Derived-view refresh mints and applies identities for new views
-   before it inserts their `derived_views` rows. A mailbox row without an
-   identity row is therefore a transient state: the read path writes nothing
-   and reports a temporary failure rather than a substitute GUID, and the
-   materializer's own catch-up and retry apply the identity.
+   before it inserts their `derived_views` rows. Every derived-view
+   materializer operation that writes a `derived_views` row first ensures the
+   view's identity and writes its `mailbox_identities` row in the same DuckDB
+   transaction as the `derived_views` row, at the journal offset and sequence
+   of the key's first identity record, exactly as catch-up replay would write
+   it; an existing view without a row gets one the same way. A refresh that
+   rolls back after minting leaves an orphan identity record, which a later
+   catch-up applies. A view whose catalog row holds another GUID than the
+   journal is corruption and fails with `G_IO_ERROR_INVALID_DATA`. A mailbox
+   row without an identity row is therefore a transient state: the read path
+   writes nothing and reports a temporary failure rather than a substitute
+   GUID, and the materializer's own catch-up and retry apply the identity.
 
 10. **Automatic startup adoption.** After the first catch-up `wyreboxd`
     appends an identity for every key without one: existing `mailboxes` and
