@@ -1115,11 +1115,126 @@ test_no_journal_ingest_preserves_raw_malformed_bytes (void)
     remove_tree (root);
 }
 
+typedef struct
+{
+    GPtrArray *accounts;
+    guint records_seen;
+    const char *journal_root;
+    WyreboxJournalWriter *writer;
+    gboolean fail;
+} PreAppendRecorder;
+
+static gboolean
+record_pre_append (const char *account_identity, gpointer user_data,
+    GError **error)
+{
+    PreAppendRecorder *recorder = user_data;
+
+    g_ptr_array_add (recorder->accounts, g_strdup (account_identity));
+    recorder->records_seen =
+        count_message_delivered_records (recorder->journal_root);
+    /* Appending here would deadlock if the append lock were held. */
+    if (recorder->writer != NULL) {
+        g_autoptr (GBytes) payload = g_bytes_new_static ("x", 1);
+        guint64 offset = 0;
+        guint64 sequence = 0;
+
+        if (!wyrebox_journal_writer_append (recorder->writer,
+            WYREBOX_JOURNAL_EVENT_DAEMON_AUDIT_RECORDED, payload, &offset,
+            &sequence, error))
+            return FALSE;
+    }
+    if (recorder->fail) {
+        g_set_error (error, G_IO_ERROR, G_IO_ERROR_BUSY, "identity busy");
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+static void
+test_pre_append_func_runs_after_parse_before_append (void)
+{
+    const char *fixture_dir = g_getenv ("WYREBOX_EML_FIXTURE_DIR");
+    g_autofree char *object_root =
+        g_dir_make_tmp ("wyrebox-eml-ingestor-objects-XXXXXX", NULL);
+    g_autofree char *journal_root =
+        g_dir_make_tmp ("wyrebox-eml-ingestor-journal-XXXXXX", NULL);
+    g_autoptr (GError) error = NULL;
+    g_autoptr (GBytes) input = NULL;
+    g_autoptr (GBytes) malformed =
+        g_bytes_new_static ("no separator", strlen ("no separator"));
+    g_autoptr (WyreboxLocalObjectStore) store = NULL;
+    g_autoptr (WyreboxJournalWriter) writer = NULL;
+    g_autoptr (WyreboxEmlIngestor) ingestor = NULL;
+    g_autoptr (GPtrArray) accounts = g_ptr_array_new_with_free_func (g_free);
+    g_auto (WyreboxEmlIngestResult) result = { 0 };
+    g_auto (WyreboxEmlIngestResult) failed = { 0 };
+    g_auto (WyreboxEmlIngestResult) rejected = { 0 };
+    g_auto (WyreboxEmlIngestResult) unaccounted = { 0 };
+    const char *recipients[] = { "alice@example.test", NULL };
+    PreAppendRecorder recorder = {
+        .accounts = accounts,
+        .journal_root = journal_root,
+    };
+
+    g_assert_nonnull (fixture_dir);
+    input = load_fixture_bytes (fixture_dir, "simple-crlf.eml");
+    store = wyrebox_local_object_store_new (object_root, &error);
+    g_assert_no_error (error);
+    writer = wyrebox_journal_writer_new (journal_root, &error);
+    g_assert_no_error (error);
+    ingestor = wyrebox_eml_ingestor_new_with_journal (store, writer);
+    recorder.writer = writer;
+    wyrebox_eml_ingestor_set_pre_append_func (ingestor, record_pre_append,
+        &recorder, NULL);
+
+    /* A message that does not parse never reaches the callback. */
+    g_assert_false (wyrebox_eml_ingestor_ingest_delivery_bytes (ingestor,
+        malformed, "delivery-0", NULL, "account-1", "sender@example.test",
+        recipients, &rejected, &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+    g_clear_error (&error);
+    g_assert_cmpuint (accounts->len, ==, 0);
+
+    /* A failing callback stops the delivery before anything is appended. */
+    recorder.fail = TRUE;
+    g_assert_false (wyrebox_eml_ingestor_ingest_delivery_bytes (ingestor,
+        input, "delivery-1", NULL, "account-1", "sender@example.test",
+        recipients, &failed, &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_BUSY);
+    g_clear_error (&error);
+    g_assert_cmpuint (accounts->len, ==, 1);
+    g_assert_cmpuint (count_message_delivered_records (journal_root), ==, 0);
+
+    recorder.fail = FALSE;
+    g_assert_true (wyrebox_eml_ingestor_ingest_delivery_bytes (ingestor,
+        input, "delivery-1", NULL, "account-1", "sender@example.test",
+        recipients, &result, &error));
+    g_assert_no_error (error);
+    g_assert_cmpuint (accounts->len, ==, 2);
+    g_assert_cmpstr (g_ptr_array_index (accounts, 1), ==, "account-1");
+    g_assert_cmpuint (recorder.records_seen, ==, 0);
+    g_assert_cmpuint (count_message_delivered_records (journal_root), ==, 1);
+
+    /* Deliveries without an account identity do not call it. */
+    g_assert_true (wyrebox_eml_ingestor_ingest_bytes (ingestor, input,
+        &unaccounted, &error));
+    g_assert_no_error (error);
+    g_assert_cmpuint (accounts->len, ==, 2);
+
+    remove_tree (object_root);
+    remove_tree (journal_root);
+}
+
 int
 main (int argc, char **argv)
 {
     g_test_init (&argc, &argv, NULL);
 
+    g_test_add_func ("/ingestion/eml-ingestor/"
+        "pre-append-func-runs-after-parse-before-append",
+        test_pre_append_func_runs_after_parse_before_append);
     g_test_add_func ("/ingestion/eml-ingestor/raw-fixture-into-object-store",
         test_ingests_raw_fixture_into_object_store);
     g_test_add_func ("/ingestion/eml-ingestor/message-delivered-journal",

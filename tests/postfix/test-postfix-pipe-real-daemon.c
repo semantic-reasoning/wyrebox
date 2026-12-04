@@ -2,6 +2,7 @@
 #include "wyrebox-daemon-runtime.h"
 #include "wyrebox-journal-reader.h"
 #include "wyrebox-local-object-store.h"
+#include "wyrebox-mailbox-identity-assigned-payload.h"
 #include "wyrebox-message-delivered-payload.h"
 #include "wyrebox-schema-metadata-store.h"
 #include "wyrebox-test-daemon.h"
@@ -229,6 +230,41 @@ count_message_delivered_records (const char *journal_root_dir,
     return count;
 }
 
+/* Returns the "<account>|<namespace id>" of the only identity record. */
+static char *
+only_mailbox_identity (const char *journal_root_dir)
+{
+    g_autoptr (GError) error = NULL;
+    g_autoptr (WyreboxJournalReader) reader = NULL;
+    char *identity = NULL;
+
+    reader = wyrebox_journal_reader_new (journal_root_dir, &error);
+    g_assert_no_error (error);
+    while (TRUE) {
+        g_auto (WyreboxJournalRecord) record = { 0 };
+        g_auto (WyreboxMailboxIdentityAssignedPayload) payload = { 0 };
+        gboolean eof = FALSE;
+
+        if (!wyrebox_journal_reader_read_next (reader, &record, &eof, &error)) {
+            g_assert_no_error (error);
+            g_assert_true (eof);
+            return identity;
+        }
+        if (record.event_type !=
+            WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED)
+            continue;
+
+        g_assert_null (identity);
+        g_assert_true (wyrebox_mailbox_identity_assigned_payload_decode (
+                record.payload, &payload, &error));
+        g_assert_no_error (error);
+        g_assert_true (wyrebox_mailbox_guid_text_is_valid (
+                payload.mailbox_guid));
+        identity = g_strdup_printf ("%s|%s", payload.account_id,
+                payload.namespace_id);
+    }
+}
+
 static void
 test_pipe_helper_delivers_through_wyreboxd_and_persists_journal (void)
 {
@@ -252,6 +288,7 @@ test_pipe_helper_delivers_through_wyreboxd_and_persists_journal (void)
     g_autofree char *stderr_path = g_build_filename (root, "wyreboxd.stderr",
             NULL);
     g_autofree char *daemon_stderr = NULL;
+    g_autofree char *identity = NULL;
     g_auto (ProcessResult) helper_result = { 0 };
     g_auto (WyreboxMessageDeliveredPayload) payload = { 0 };
     g_autoptr (WyreboxLocalObjectStore) object_store = NULL;
@@ -313,6 +350,10 @@ test_pipe_helper_delivers_through_wyreboxd_and_persists_journal (void)
     g_assert_cmpstr (payload.recipients[0], ==, "alice@example.com");
     g_assert_null (payload.recipients[1]);
     g_assert_cmpuint (payload.size_bytes, ==, sizeof (message) - 1);
+
+    /* The new account's INBOX got exactly one identity. */
+    identity = only_mailbox_identity (journal_dir);
+    g_assert_cmpstr (identity, ==, "account-1|inbox:account-1");
 
     object_store = wyrebox_local_object_store_open_existing (object_dir,
             &error);

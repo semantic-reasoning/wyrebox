@@ -1,0 +1,535 @@
+#include "wyrebox-daemon-delivery-ingestion-dispatcher.h"
+#include "wyrebox-daemon-delivery-materialization.h"
+#include "wyrebox-daemon-mailbox-identity-adoption.h"
+#include "wyrebox-daemon-runtime.h"
+#include "wyrebox-eml-ingestor.h"
+#include "wyrebox-journal-reader.h"
+#include "wyrebox-journal-writer.h"
+#include "wyrebox-local-object-store.h"
+#include "wyrebox-mailbox-identity-assigned-payload.h"
+#include "wyrebox-mailbox-identity-minter.h"
+#include "wyrebox-postfix-lmtp-reply.h"
+#include "wyrebox-postfix-pipe-outcome.h"
+
+#include <duckdb.h>
+#include <gio/gio.h>
+#include <glib.h>
+#include <glib/gstdio.h>
+#include <string.h>
+#include <sysexits.h>
+#include <unistd.h>
+
+#define JOURNAL_SEGMENT_NAME "00000000000000000000.wbj"
+
+typedef struct
+{
+    gchar *root;
+    gchar *object_root;
+    gchar *journal_root;
+    gchar *catalog_path;
+    gint guid_counter;
+    WyreboxLocalObjectStore *object_store;
+    WyreboxJournalWriter *writer;
+    WyreboxDaemonDeliveryMaterialization *materialization;
+    WyreboxMailboxIdentityMinter *minter;
+    WyreboxEmlIngestor *ingestor;
+    GBytes *message;
+} Fixture;
+
+static void
+remove_tree (const char *path)
+{
+    g_autoptr (GDir) dir = NULL;
+    const char *name = NULL;
+
+    dir = g_dir_open (path, 0, NULL);
+    if (dir == NULL) {
+        (void)g_remove (path);
+        return;
+    }
+
+    while ((name = g_dir_read_name (dir)) != NULL) {
+        g_autofree char *child = g_build_filename (path, name, NULL);
+
+        remove_tree (child);
+    }
+
+    (void)g_rmdir (path);
+}
+
+static gchar *
+generate_guid (gpointer user_data, GError **error)
+{
+    gint *counter = user_data;
+    gint value = g_atomic_int_add (counter, 1) + 1;
+
+    return g_strdup_printf ("01890a5d-ac96-7000-8000-%012x", value);
+}
+
+/* Opens the writer and everything that depends on it. */
+static void
+fixture_open (Fixture *fixture)
+{
+    g_autoptr (GError) error = NULL;
+
+    fixture->writer = wyrebox_journal_writer_new (fixture->journal_root,
+            &error);
+    g_assert_no_error (error);
+    fixture->materialization = wyrebox_daemon_delivery_materialization_new (
+        fixture->catalog_path, fixture->journal_root, fixture->writer,
+        fixture->object_store, &error);
+    g_assert_no_error (error);
+    fixture->minter = wyrebox_mailbox_identity_minter_new (
+        fixture->journal_root, fixture->writer, generate_guid,
+        &fixture->guid_counter, NULL, &error);
+    g_assert_no_error (error);
+    fixture->ingestor = wyrebox_eml_ingestor_new_with_journal (
+        fixture->object_store, fixture->writer);
+    wyrebox_daemon_mailbox_identity_install_delivery_minting (
+        fixture->ingestor, fixture->minter, fixture->materialization);
+}
+
+/* Drops every reference to the writer, like a daemon exit. */
+static void
+fixture_close (Fixture *fixture)
+{
+    g_clear_object (&fixture->ingestor);
+    g_clear_object (&fixture->minter);
+    if (fixture->materialization != NULL)
+        wyrebox_daemon_delivery_materialization_stop (
+            fixture->materialization);
+    g_clear_object (&fixture->materialization);
+    g_clear_object (&fixture->writer);
+}
+
+static void
+fixture_set_up (Fixture *fixture, gconstpointer user_data)
+{
+    const char *fixture_dir = g_getenv ("WYREBOX_EML_FIXTURE_DIR");
+    g_autoptr (GError) error = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *contents = NULL;
+    gsize length = 0;
+
+    g_assert_nonnull (fixture_dir);
+    path = g_build_filename (fixture_dir, "simple-crlf.eml", NULL);
+    g_assert_true (g_file_get_contents (path, &contents, &length, &error));
+    g_assert_no_error (error);
+    fixture->message = g_bytes_new_take (g_steal_pointer (&contents), length);
+
+    fixture->root = g_dir_make_tmp ("wyrebox-identity-minting-XXXXXX",
+            &error);
+    g_assert_no_error (error);
+    fixture->object_root = g_build_filename (fixture->root, "objects", NULL);
+    fixture->journal_root = g_build_filename (fixture->root, "journal", NULL);
+    fixture->catalog_path = g_build_filename (fixture->root,
+            "catalog.duckdb", NULL);
+    fixture->object_store =
+        wyrebox_local_object_store_new (fixture->object_root, &error);
+    g_assert_no_error (error);
+    g_assert_true (wyrebox_daemon_runtime_prepare_catalog (
+            fixture->journal_root, fixture->catalog_path, FALSE, &error));
+    g_assert_no_error (error);
+    fixture_open (fixture);
+}
+
+static void
+fixture_tear_down (Fixture *fixture, gconstpointer user_data)
+{
+    fixture_close (fixture);
+    g_clear_object (&fixture->object_store);
+    g_clear_pointer (&fixture->message, g_bytes_unref);
+    remove_tree (fixture->root);
+    g_clear_pointer (&fixture->catalog_path, g_free);
+    g_clear_pointer (&fixture->journal_root, g_free);
+    g_clear_pointer (&fixture->object_root, g_free);
+    g_clear_pointer (&fixture->root, g_free);
+}
+
+static gboolean
+deliver (Fixture *fixture, const gchar *delivery_id, const gchar *account_id,
+    GError **error)
+{
+    const gchar *const recipients[] = { "user@example.test", NULL };
+    g_auto (WyreboxEmlIngestResult) result = { 0 };
+
+    return wyrebox_eml_ingestor_ingest_delivery_bytes (fixture->ingestor,
+               fixture->message, delivery_id, NULL, account_id,
+               "sender@example.test", recipients, &result, error);
+}
+
+/*
+ * Lists the journal as "D" for MessageDelivered and
+ * "I:<account>:<namespace id>:<guid>" for MailboxIdentityAssigned, joined by
+ * spaces.
+ */
+static gchar *
+journal_summary (Fixture *fixture)
+{
+    g_autoptr (WyreboxJournalReader) reader = NULL;
+    g_autoptr (GError) error = NULL;
+    g_autoptr (GString) summary = g_string_new (NULL);
+
+    reader = wyrebox_journal_reader_new (fixture->journal_root, &error);
+    g_assert_no_error (error);
+    for (;;) {
+        g_auto (WyreboxJournalRecord) record = { 0 };
+        gboolean eof = FALSE;
+
+        if (!wyrebox_journal_reader_read_next (reader, &record, &eof,
+            &error)) {
+            g_assert_no_error (error);
+            g_assert_true (eof);
+            return g_string_free (g_steal_pointer (&summary), FALSE);
+        }
+        if (summary->len > 0)
+            g_string_append_c (summary, ' ');
+        if (record.event_type == WYREBOX_JOURNAL_EVENT_MESSAGE_DELIVERED) {
+            g_string_append (summary, "D");
+        } else if (record.event_type ==
+            WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED) {
+            g_auto (WyreboxMailboxIdentityAssignedPayload) payload = { 0 };
+
+            g_assert_true (wyrebox_mailbox_identity_assigned_payload_decode (
+                    record.payload, &payload, &error));
+            g_assert_no_error (error);
+            g_assert_cmpint (payload.namespace_kind, ==,
+                WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX);
+            g_string_append_printf (summary, "I:%s:%s:%s",
+                payload.account_id, payload.namespace_id,
+                payload.mailbox_guid);
+        } else {
+            g_string_append_printf (summary, "?%d", record.event_type);
+        }
+    }
+}
+
+static guint
+count_words (const gchar *summary, const gchar *prefix)
+{
+    g_auto (GStrv) words = g_strsplit (summary, " ", -1);
+    guint count = 0;
+
+    for (gsize i = 0; words[i] != NULL; i++) {
+        if (g_str_has_prefix (words[i], prefix))
+            count++;
+    }
+
+    return count;
+}
+
+#define GUID(n) "01890a5d-ac96-7000-8000-00000000000" #n
+
+typedef struct
+{
+    Fixture *fixture;
+    gint *waiting;
+    gchar *delivery_id;
+    gboolean ok;
+} DeliveryThread;
+
+static gpointer
+deliver_in_thread (gpointer user_data)
+{
+    DeliveryThread *thread = user_data;
+    g_autoptr (GError) error = NULL;
+
+    g_atomic_int_dec_and_test (thread->waiting);
+    while (g_atomic_int_get (thread->waiting) > 0)
+        g_thread_yield ();
+    thread->ok = deliver (thread->fixture, thread->delivery_id, "account-1",
+            &error);
+    g_assert_no_error (error);
+
+    return NULL;
+}
+
+static void
+test_concurrent_first_deliveries_append_one_identity (Fixture *fixture,
+    gconstpointer user_data)
+{
+    DeliveryThread threads[6] = { 0 };
+    GThread *handles[G_N_ELEMENTS (threads)] = { 0 };
+    gint waiting = G_N_ELEMENTS (threads);
+    g_autofree gchar *summary = NULL;
+
+    for (gsize i = 0; i < G_N_ELEMENTS (threads); i++) {
+        threads[i].fixture = fixture;
+        threads[i].waiting = &waiting;
+        threads[i].delivery_id = g_strdup_printf ("delivery-%zu", i);
+        handles[i] = g_thread_new ("deliver", deliver_in_thread, &threads[i]);
+    }
+    for (gsize i = 0; i < G_N_ELEMENTS (threads); i++) {
+        g_thread_join (handles[i]);
+        g_assert_true (threads[i].ok);
+        g_free (threads[i].delivery_id);
+    }
+
+    summary = journal_summary (fixture);
+    g_assert_cmpuint (count_words (summary, "I:"), ==, 1);
+    g_assert_cmpuint (count_words (summary, "D"), ==, 6);
+    /* The identity precedes every delivery that uses the mailbox. */
+    g_assert_true (g_str_has_prefix (summary,
+        "I:account-1:inbox:account-1:" GUID (1) " D"));
+}
+
+static void
+test_retried_delivery_appends_no_identity (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (GError) error = NULL;
+    g_autofree gchar *summary = NULL;
+
+    g_assert_true (deliver (fixture, "delivery-1", "account-1", &error));
+    g_assert_no_error (error);
+    g_assert_true (deliver (fixture, "delivery-1", "account-1", &error));
+    g_assert_no_error (error);
+
+    summary = journal_summary (fixture);
+    g_assert_cmpstr (summary, ==,
+        "I:account-1:inbox:account-1:" GUID (1) " D");
+}
+
+static void
+test_two_accounts_get_distinct_identities (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (GError) error = NULL;
+    g_autofree gchar *summary = NULL;
+
+    g_assert_true (deliver (fixture, "delivery-1", "account-1", &error));
+    g_assert_no_error (error);
+    g_assert_true (deliver (fixture, "delivery-2", "account-2", &error));
+    g_assert_no_error (error);
+    g_assert_true (deliver (fixture, "delivery-3", "account-1", &error));
+    g_assert_no_error (error);
+
+    summary = journal_summary (fixture);
+    g_assert_cmpstr (summary, ==,
+        "I:account-1:inbox:account-1:" GUID (1) " D "
+        "I:account-2:inbox:account-2:" GUID (2) " D D");
+}
+
+static void
+exec_catalog_sql (const gchar *catalog_path, const gchar *sql)
+{
+    duckdb_database database = NULL;
+    duckdb_connection connection = NULL;
+
+    g_assert_cmpint (duckdb_open (catalog_path, &database), ==,
+        DuckDBSuccess);
+    g_assert_cmpint (duckdb_connect (database, &connection), ==,
+        DuckDBSuccess);
+    g_assert_cmpint (duckdb_query (connection, sql, NULL), ==, DuckDBSuccess);
+    duckdb_disconnect (&connection);
+    duckdb_close (&database);
+}
+
+static void
+test_seeded_inbox_uses_its_mailbox_id (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (GError) error = NULL;
+    g_autofree gchar *summary = NULL;
+
+    /* The materialization keeps the catalog open; reopen around the seed. */
+    fixture_close (fixture);
+    exec_catalog_sql (fixture->catalog_path,
+        "INSERT INTO accounts (account_id) VALUES ('account-b');"
+        "INSERT INTO mailboxes (mailbox_id, account_id, imap_name, "
+        "is_selectable, is_visible) "
+        "VALUES ('inbox-b', 'account-b', 'INBOX', TRUE, TRUE);");
+    fixture_open (fixture);
+
+    g_assert_true (deliver (fixture, "delivery-1", "account-b", &error));
+    g_assert_no_error (error);
+    g_assert_true (deliver (fixture, "delivery-2", "account-b", &error));
+    g_assert_no_error (error);
+
+    summary = journal_summary (fixture);
+    g_assert_cmpstr (summary, ==, "I:account-b:inbox-b:" GUID (1) " D D");
+}
+
+static void
+test_known_account_skips_the_catalog (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (GError) error = NULL;
+    g_autofree gchar *summary = NULL;
+
+    g_assert_true (deliver (fixture, "delivery-1", "account-1", &error));
+    g_assert_no_error (error);
+
+    /*
+     * Break the INBOX lookup: a delivery that resolved it again would fail,
+     * so this one must take the registry fast path.
+     */
+    fixture_close (fixture);
+    exec_catalog_sql (fixture->catalog_path,
+        "DROP TABLE mailboxes CASCADE;");
+    fixture_open (fixture);
+    g_assert_true (deliver (fixture, "delivery-2", "account-1", &error));
+    g_assert_no_error (error);
+
+    summary = journal_summary (fixture);
+    g_assert_cmpstr (summary, ==,
+        "I:account-1:inbox:account-1:" GUID (1) " D D");
+}
+
+static gboolean
+fail_nth_append (const char *journal_root_dir, gpointer user_data,
+    GError **error)
+{
+    gint *countdown = user_data;
+
+    (*countdown)--;
+    if (*countdown != 0)
+        return TRUE;
+
+    g_set_error (error, G_IO_ERROR, G_IO_ERROR_NO_SPACE, "disk full");
+    return FALSE;
+}
+
+static void
+test_crash_between_appends_leaves_one_identity (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (GError) error = NULL;
+    g_autofree gchar *summary = NULL;
+    gint countdown = 2;
+
+    /* The identity is appended, then the delivery append fails. */
+    wyrebox_journal_writer_set_test_append_hook (fixture->writer,
+        fail_nth_append, &countdown, NULL);
+    g_assert_false (deliver (fixture, "delivery-1", "account-1", &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_NO_SPACE);
+    g_clear_error (&error);
+
+    /* Restart, then Postfix retries the same delivery. */
+    fixture_close (fixture);
+    fixture_open (fixture);
+    g_assert_true (deliver (fixture, "delivery-1", "account-1", &error));
+    g_assert_no_error (error);
+
+    summary = journal_summary (fixture);
+    g_assert_cmpstr (summary, ==,
+        "I:account-1:inbox:account-1:" GUID (1) " D");
+    g_assert_cmpint (fixture->guid_counter, ==, 1);
+}
+
+static void
+test_torn_identity_after_committed_records_is_recovered (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (GError) error = NULL;
+    g_autofree gchar *segment = NULL;
+    g_autofree gchar *summary = NULL;
+    GStatBuf st = { 0 };
+    guint64 safe_end = 0;
+    guint64 safe_sequence = 0;
+    gint countdown = 2;
+
+    g_assert_true (deliver (fixture, "delivery-1", "account-1", &error));
+    g_assert_no_error (error);
+
+    wyrebox_journal_writer_set_test_append_hook (fixture->writer,
+        fail_nth_append, &countdown, NULL);
+    g_assert_false (deliver (fixture, "delivery-2", "account-2", &error));
+    g_clear_error (&error);
+    fixture_close (fixture);
+
+    segment = g_build_filename (fixture->journal_root, JOURNAL_SEGMENT_NAME,
+            NULL);
+    g_assert_cmpint (g_stat (segment, &st), ==, 0);
+    g_assert_cmpint (truncate (segment, st.st_size - 3), ==, 0);
+    g_assert_true (wyrebox_journal_writer_recover_torn_suffix (
+            fixture->journal_root, &safe_end, &safe_sequence, &error));
+    g_assert_no_error (error);
+    g_assert_cmpuint (safe_sequence, ==, 2);
+
+    fixture_open (fixture);
+    g_assert_true (deliver (fixture, "delivery-2", "account-2", &error));
+    g_assert_no_error (error);
+
+    /* The torn GUID was never durable, so a fresh one is minted. */
+    summary = journal_summary (fixture);
+    g_assert_cmpstr (summary, ==,
+        "I:account-1:inbox:account-1:" GUID (1) " D "
+        "I:account-2:inbox:account-2:" GUID (3) " D");
+}
+
+static void
+test_failed_identity_append_is_temporary (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (GError) error = NULL;
+    g_autoptr (WyreboxDaemonDeliveryIngestionService) service = NULL;
+    g_auto (WyreboxDaemonDeliveryIngestionRequest) request = { 0 };
+    g_auto (WyreboxDaemonResponseFrame) frame = { 0 };
+    g_auto (WyreboxPostfixPipeDecision) pipe_decision = { 0 };
+    g_auto (WyreboxPostfixLmtpReply) lmtp_reply = { 0 };
+    g_autofree gchar *summary = NULL;
+    const gchar *recipients[] = { "user@example.test", NULL };
+    gint countdown = 1;
+
+    g_assert_true (wyrebox_daemon_delivery_ingestion_request_init (&request,
+        "delivery-1", "queue-1", "sender@example.test", recipients,
+        fixture->message, &error));
+    g_assert_no_error (error);
+    service = wyrebox_daemon_delivery_ingestion_service_new_with_ingestor (
+        fixture->ingestor);
+
+    wyrebox_journal_writer_set_test_append_hook (fixture->writer,
+        fail_nth_append, &countdown, NULL);
+    g_test_expect_message (NULL, G_LOG_LEVEL_WARNING,
+        "mailbox identity append for account-1 failed: disk full");
+    g_assert_true (wyrebox_daemon_delivery_ingestion_dispatch (service,
+        "request-1", "postfix", "account-1", "postfix", "correlation-1",
+        &request, &frame, &error));
+    g_test_assert_expected_messages ();
+    g_assert_no_error (error);
+
+    g_assert_cmpint (frame.kind, ==, WYREBOX_DAEMON_RESPONSE_FRAME_ERROR);
+    g_assert_cmpint (frame.error.error_class, ==,
+        WYREBOX_DAEMON_ERROR_TEMPORARY_FAILURE);
+    summary = journal_summary (fixture);
+    g_assert_cmpstr (summary, ==, "");
+
+    g_assert_true (wyrebox_postfix_pipe_decision_init_from_response (
+            &pipe_decision, &frame, &error));
+    g_assert_no_error (error);
+    g_assert_cmpint (pipe_decision.exit_status, ==, EX_TEMPFAIL);
+    g_assert_true (wyrebox_postfix_lmtp_reply_init_from_response (
+            &lmtp_reply, &frame, &error));
+    g_assert_no_error (error);
+    g_assert_cmpint (lmtp_reply.reply_code, ==, 451);
+}
+
+#define ADD_MINTING_TEST(path, func) \
+        g_test_add ("/daemon/mailbox-identity-minting/" path, Fixture, NULL, \
+            fixture_set_up, func, fixture_tear_down)
+
+int
+main (int argc, char **argv)
+{
+    g_test_init (&argc, &argv, NULL);
+
+    ADD_MINTING_TEST ("concurrent-first-deliveries-append-one-identity",
+        test_concurrent_first_deliveries_append_one_identity);
+    ADD_MINTING_TEST ("retried-delivery-appends-no-identity",
+        test_retried_delivery_appends_no_identity);
+    ADD_MINTING_TEST ("two-accounts-get-distinct-identities",
+        test_two_accounts_get_distinct_identities);
+    ADD_MINTING_TEST ("seeded-inbox-uses-its-mailbox-id",
+        test_seeded_inbox_uses_its_mailbox_id);
+    ADD_MINTING_TEST ("known-account-skips-the-catalog",
+        test_known_account_skips_the_catalog);
+    ADD_MINTING_TEST ("crash-between-appends-leaves-one-identity",
+        test_crash_between_appends_leaves_one_identity);
+    ADD_MINTING_TEST ("torn-identity-after-committed-records-is-recovered",
+        test_torn_identity_after_committed_records_is_recovered);
+    ADD_MINTING_TEST ("failed-identity-append-is-temporary",
+        test_failed_identity_append_is_temporary);
+
+    return g_test_run ();
+}

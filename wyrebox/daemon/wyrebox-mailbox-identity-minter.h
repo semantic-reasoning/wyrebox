@@ -71,7 +71,8 @@ WyreboxMailboxIdentityMinter *wyrebox_mailbox_identity_minter_new (
  * for one key serialize on the mint lock, so exactly one record is appended.
  *
  * Fails with G_IO_ERROR_INVALID_ARGUMENT when @account_id or @namespace_id is
- * empty or @namespace_kind is unknown, and with G_IO_ERROR_BUSY when the GUID
+ * empty or not UTF-8 (DuckDB stores them as VARCHAR) or @namespace_kind is
+ * unknown, and with G_IO_ERROR_BUSY when the GUID
  * cannot be generated or the record cannot be appended, so callers report a
  * temporary failure; the message keeps the original error. A generated GUID
  * that is invalid or already bound fails with G_IO_ERROR_FAILED. On failure

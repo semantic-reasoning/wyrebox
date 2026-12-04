@@ -102,6 +102,31 @@ gboolean wyrebox_eml_ingestor_ingest_bytes (WyreboxEmlIngestor *self,
     GError **error);
 
 /*
+ * Called by wyrebox_eml_ingestor_ingest_delivery_bytes() for a journaled
+ * delivery with an account identity, after the message metadata parsed and
+ * before MessageDelivered is appended, outside the journal append lock. A
+ * failure fails the delivery with @error before anything is appended.
+ */
+typedef gboolean (*WyreboxEmlIngestorPreAppendFunc) (
+    const char *account_identity,
+    gpointer user_data,
+    GError **error);
+
+/*
+ * Installs @func, replacing and destroying any previous one, so never pass
+ * the installed @user_data again. Set it before the ingestor is shared
+ * between threads.
+ *
+ * @user_data: (closure func): data for @func.
+ * @destroy: (nullable): frees @user_data when it is replaced or the ingestor
+ *   is finalized.
+ */
+void wyrebox_eml_ingestor_set_pre_append_func (WyreboxEmlIngestor *self,
+    WyreboxEmlIngestorPreAppendFunc func,
+    gpointer user_data,
+    GDestroyNotify destroy);
+
+/*
  * Identity-aware variant for daemon delivery ingestion. The raw object and
  * journal success semantics are identical to wyrebox_eml_ingestor_ingest_bytes,
  * but the MessageDelivered payload records daemon delivery identity as v3 when

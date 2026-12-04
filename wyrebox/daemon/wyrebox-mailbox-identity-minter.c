@@ -169,14 +169,16 @@ key_is_valid (const gchar *account_id,
     const gchar *namespace_id, GError **error)
 {
     if (account_id == NULL || account_id[0] == '\0' ||
+        !g_utf8_validate (account_id, -1, NULL) ||
         namespace_id == NULL || namespace_id[0] == '\0' ||
+        !g_utf8_validate (namespace_id, -1, NULL) ||
         wyrebox_mailbox_identity_namespace_kind_to_string (namespace_kind) ==
         NULL) {
         g_set_error (error,
             G_IO_ERROR,
             G_IO_ERROR_INVALID_ARGUMENT,
-            "a mailbox identity needs an account, a known namespace kind, "
-            "and a namespace id");
+            "a mailbox identity needs a UTF-8 account, a known namespace "
+            "kind, and a UTF-8 namespace id");
         return FALSE;
     }
 

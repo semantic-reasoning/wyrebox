@@ -11,6 +11,9 @@ struct _WyreboxEmlIngestor
     GObject parent_instance;
     WyreboxLocalObjectStore *object_store;
     WyreboxJournalWriter *journal_writer;
+    WyreboxEmlIngestorPreAppendFunc pre_append_func;
+    gpointer pre_append_data;
+    GDestroyNotify pre_append_destroy;
 };
 
 typedef struct
@@ -35,6 +38,8 @@ wyrebox_eml_ingestor_finalize (GObject *object)
 {
     WyreboxEmlIngestor *self = WYREBOX_EML_INGESTOR (object);
 
+    if (self->pre_append_destroy != NULL)
+        self->pre_append_destroy (self->pre_append_data);
     g_clear_object (&self->object_store);
     g_clear_object (&self->journal_writer);
 
@@ -324,6 +329,20 @@ wyrebox_eml_ingestor_ingest_bytes (WyreboxEmlIngestor *self,
                NULL, NULL, NULL, out_result, error);
 }
 
+void
+wyrebox_eml_ingestor_set_pre_append_func (WyreboxEmlIngestor *self,
+    WyreboxEmlIngestorPreAppendFunc func, gpointer user_data,
+    GDestroyNotify destroy)
+{
+    g_return_if_fail (WYREBOX_IS_EML_INGESTOR (self));
+
+    if (self->pre_append_destroy != NULL)
+        self->pre_append_destroy (self->pre_append_data);
+    self->pre_append_func = func;
+    self->pre_append_data = user_data;
+    self->pre_append_destroy = destroy;
+}
+
 gboolean
 wyrebox_eml_ingestor_ingest_delivery_bytes (WyreboxEmlIngestor *self,
     GBytes *bytes, const char *delivery_id, const char *queue_id,
@@ -349,6 +368,11 @@ wyrebox_eml_ingestor_ingest_delivery_bytes (WyreboxEmlIngestor *self,
 
     result.size_bytes = (guint64)g_bytes_get_size (bytes);
     if (!wyrebox_eml_metadata_parse_bytes (bytes, &metadata, error))
+        return FALSE;
+
+    if (account_identity != NULL && self->pre_append_func != NULL &&
+        !self->pre_append_func (account_identity, self->pre_append_data,
+        error))
         return FALSE;
 
     object_key = compute_object_key (bytes);
