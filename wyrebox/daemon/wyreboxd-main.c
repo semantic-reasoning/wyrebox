@@ -373,6 +373,7 @@ run_daemon (int argc, char **argv)
     g_autoptr (WyreboxJournalWriter) journal_writer = NULL;
     g_autoptr (WyreboxDaemonDeliveryMaterialization) materialization = NULL;
     g_autoptr (WyreboxMailboxIdentityMinter) identity_minter = NULL;
+    guint adopted_identities = 0;
     g_autoptr (WyreboxEmlIngestor) ingestor = NULL;
     g_autoptr (WyreboxDaemonDeliveryIngestionService) delivery_service = NULL;
     g_autoptr (WyreboxDaemonDuckDBQueryTemplateService) query_template_service =
@@ -547,6 +548,26 @@ run_daemon (int argc, char **argv)
         return EX_OSERR;
     }
 
+    if (!wyrebox_daemon_delivery_materialization_catch_up (materialization,
+        &error)) {
+        g_printerr ("wyreboxd: delivery materialization failed: %s\n",
+            error->message);
+        return wyrebox_daemon_exit_code_for_startup_error (error);
+    }
+
+    /*
+     * Mailboxes created before identities existed get one, and the second
+     * pass materializes it before any client can see the mailbox (ADR 0008).
+     */
+    if (!wyrebox_daemon_mailbox_identity_adopt (identity_minter,
+        materialization, journal_writer, journal_root_dir, &adopted_identities,
+        &error)) {
+        g_printerr ("wyreboxd: mailbox identity adoption: %s\n",
+            error->message);
+        return wyrebox_daemon_exit_code_for_startup_error (error);
+    }
+    if (adopted_identities > 0)
+        g_message ("adopted %u mailbox identities", adopted_identities);
     if (!wyrebox_daemon_delivery_materialization_catch_up (materialization,
         &error)) {
         g_printerr ("wyreboxd: delivery materialization failed: %s\n",

@@ -2008,6 +2008,42 @@ test_wyreboxd_live_delivery_mints_inbox_identity_once (void)
 }
 
 static void
+test_wyreboxd_adopts_old_journal_once (void)
+{
+    g_auto (DaemonRoot) daemon_root = { 0 };
+    g_autoptr (GSubprocess) subprocess = NULL;
+    g_autofree char *identities = NULL;
+    g_autofree char *materialized = NULL;
+    g_autofree char *restarted = NULL;
+    g_auto (GStrv) entries = NULL;
+
+    /* Journaled without identities, as by an older daemon. */
+    daemon_root_init (&daemon_root);
+    journal_delivery_offline (&daemon_root, "delivery-1", "account-1");
+    journal_delivery_offline (&daemon_root, "delivery-2", "account-2");
+
+    /* No request reaches the daemon: startup alone materializes them. */
+    subprocess = start_daemon (&daemon_root);
+    stop_daemon (subprocess);
+    g_clear_object (&subprocess);
+
+    identities = journal_identities (&daemon_root);
+    entries = g_strsplit (identities, ";", -1);
+    g_assert_cmpuint (g_strv_length (entries), ==, 2);
+    g_assert_true (g_str_has_prefix (entries[0],
+        "account-1|inbox:account-1|"));
+    g_assert_true (g_str_has_prefix (entries[1],
+        "account-2|inbox:account-2|"));
+    materialized = catalog_identities (&daemon_root);
+    g_assert_cmpstr (materialized, ==, identities);
+
+    subprocess = start_daemon (&daemon_root);
+    stop_daemon (subprocess);
+    restarted = journal_identities (&daemon_root);
+    g_assert_cmpstr (restarted, ==, identities);
+}
+
+static void
 test_wyreboxd_exits_dataerr_on_mailbox_guid_clash (void)
 {
     g_auto (DaemonRoot) daemon_root = { 0 };
@@ -2815,6 +2851,8 @@ main (int argc, char **argv)
     g_test_add_func ("/daemon-api/wyreboxd/"
         "live-delivery-mints-inbox-identity-once",
         test_wyreboxd_live_delivery_mints_inbox_identity_once);
+    g_test_add_func ("/daemon-api/wyreboxd/adopts-old-journal-once",
+        test_wyreboxd_adopts_old_journal_once);
     g_test_add_func ("/daemon-api/wyreboxd/exits-dataerr-on-mailbox-guid-clash",
         test_wyreboxd_exits_dataerr_on_mailbox_guid_clash);
     g_test_add_func ("/daemon-api/wyreboxd/fetches-message-bytes",
