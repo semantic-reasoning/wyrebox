@@ -1162,6 +1162,76 @@ test_runtime_validate_delivery_storage_rejects_invalid_args (void)
     g_assert_nonnull (strstr (error->message, "object root"));
 }
 
+/*
+ * The fact-mutation and batch-import paths write the Projects view without
+ * minting its mailbox identity (#412), so SELECT is a temporary failure
+ * until an identity row exists. Asserts that, then seeds the row the way
+ * wyreboxd's derived-view refresh would, and returns its GUID; an existing
+ * row's GUID is returned as stored. Fixing #412 must drop the BUSY assert.
+ */
+static char *
+seed_projects_identity (const char *catalog_path, const char *account_id)
+{
+    TestDuckdbFixture fixture = { 0 };
+    g_autofree char *guid = g_strdup_printf (
+        "01890a5d-ac96-7000-8000-%012x", g_str_hash (account_id));
+    g_autofree char *count_sql = g_strdup_printf (
+        "SELECT COUNT(*) FROM mailbox_identities WHERE account_id = '%s' "
+        "AND namespace_kind = 'derived_view' "
+        "AND namespace_id = 'view-projects';", account_id);
+    g_autofree char *insert_sql = NULL;
+    guint64 existing = 0;
+
+    open_duckdb_fixture (catalog_path, &fixture);
+    existing = query_uint64 (fixture.connection, count_sql);
+    if (existing != 0) {
+        g_autofree char *guid_sql = g_strdup_printf (
+            "SELECT mailbox_guid FROM mailbox_identities "
+            "WHERE account_id = '%s' AND namespace_kind = 'derived_view' "
+            "AND namespace_id = 'view-projects';", account_id);
+        g_auto (duckdb_result) result = { 0 };
+        char *stored = NULL;
+
+        g_assert_cmpint (duckdb_query (fixture.connection, guid_sql,
+            &result), ==, DuckDBSuccess);
+        stored = duckdb_value_varchar (&result, 0, 0);
+        g_free (guid);
+        guid = g_strdup (stored);
+        duckdb_free (stored);
+        close_duckdb_fixture (&fixture);
+        return g_steal_pointer (&guid);
+    }
+    close_duckdb_fixture (&fixture);
+
+    {
+        g_autoptr (GError) error = NULL;
+        g_autoptr (WyreboxDaemonMailboxCatalogDuckDB) catalog = NULL;
+        g_auto (WyreboxDaemonMailboxSelectRequest) request = { 0 };
+        g_auto (WyreboxDaemonMailboxSelectResult) result = { 0 };
+
+        catalog = wyrebox_daemon_mailbox_catalog_duckdb_new (catalog_path,
+                &error);
+        g_assert_no_error (error);
+        g_assert_true (wyrebox_daemon_mailbox_select_request_init (&request,
+            account_id, NULL, "Projects", &error));
+        g_assert_no_error (error);
+        g_assert_false (wyrebox_daemon_mailbox_catalog_duckdb_select (NULL,
+            &request, &result, catalog, &error));
+        g_assert_error (error, G_IO_ERROR, G_IO_ERROR_BUSY);
+    }
+
+    insert_sql = g_strdup_printf (
+        "INSERT INTO mailbox_identities (account_id, namespace_kind, "
+        "namespace_id, mailbox_guid, journal_offset, journal_sequence) "
+        "VALUES ('%s', 'derived_view', 'view-projects', '%s', 1, 1);",
+        account_id, guid);
+    open_duckdb_fixture (catalog_path, &fixture);
+    execute_sql (fixture.connection, insert_sql);
+    close_duckdb_fixture (&fixture);
+
+    return g_steal_pointer (&guid);
+}
+
 static void
 assert_select_projects (const char *catalog_path,
     const char *account_id,
@@ -1172,6 +1242,7 @@ assert_select_projects (const char *catalog_path,
     g_autoptr (WyreboxDaemonMailboxCatalogDuckDB) catalog = NULL;
     g_auto (WyreboxDaemonMailboxSelectRequest) request = { 0 };
     g_auto (WyreboxDaemonMailboxSelectResult) result = { 0 };
+    g_autofree char *guid = seed_projects_identity (catalog_path, account_id);
 
     catalog = wyrebox_daemon_mailbox_catalog_duckdb_new (catalog_path, &error);
     g_assert_no_error (error);
@@ -1186,6 +1257,7 @@ assert_select_projects (const char *catalog_path,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_VIRTUAL);
     g_assert_cmpstr (result.mailbox_id, ==, "view-projects");
     g_assert_cmpstr (result.mailbox_name, ==, "Projects");
+    g_assert_cmpstr (result.mailbox_guid, ==, guid);
     g_assert_cmpuint (result.message_count, ==, expected_message_count);
     g_assert_cmpuint (result.uid_next, ==, expected_uid_next);
     g_assert_cmpuint (result.uid_validity, !=, 0);

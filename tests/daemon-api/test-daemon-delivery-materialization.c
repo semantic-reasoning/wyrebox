@@ -334,12 +334,27 @@ test_catch_up_materializes_into_account_inbox (Fixture *fixture,
             materialization, &error));
     g_assert_no_error (error);
 
+    /* wyreboxd mints INBOX's identity before delivery; this test ingests
+     * without it, so SELECT is a temporary failure until the row exists. */
     g_assert_true (wyrebox_daemon_mailbox_select_request_init (&request,
         "account-1", NULL, "INBOX", &error));
     g_assert_no_error (error);
+    g_assert_false (wyrebox_daemon_mailbox_catalog_duckdb_select (NULL,
+        &request, &result, catalog, &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_BUSY);
+    g_clear_error (&error);
+    exec_catalog_sql (fixture->catalog_path,
+        "INSERT INTO mailbox_identities (account_id, namespace_kind, "
+        "namespace_id, mailbox_guid, journal_offset, journal_sequence) "
+        "SELECT account_id, 'mailbox', mailbox_id, "
+        "'01890a5d-ac96-7000-8000-000000000001', 1, 1 FROM mailboxes "
+        "WHERE account_id = 'account-1' AND imap_name = 'INBOX';");
+
     g_assert_true (wyrebox_daemon_mailbox_catalog_duckdb_select (NULL,
         &request, &result, catalog, &error));
     g_assert_no_error (error);
+    g_assert_cmpstr (result.mailbox_guid, ==,
+        "01890a5d-ac96-7000-8000-000000000001");
     g_assert_cmpuint (result.message_count, ==, 2);
     g_assert_cmpuint (result.uid_next, ==, 3);
     g_assert_cmpuint (inbox_uid (fixture->catalog_path, "account-1", &second),
