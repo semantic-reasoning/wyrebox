@@ -135,7 +135,7 @@ list_mailboxes_fixture (const WyreboxDaemonRequestIdentity *identity,
   return wyrebox_daemon_mailbox_list_result_append_entry (out_result,
       WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY,
       "mailbox-inbox",
-      "INBOX", NULL,
+      "INBOX", "01890a5d-ac96-7000-8000-000000000001",
       "/",
       "\\Inbox",
       TRUE,
@@ -283,6 +283,8 @@ assert_mailbox_list_response (GBytes *response)
   g_assert_true (entry.getKind () == MailboxListEntryKind::ORDINARY);
   g_assert_cmpstr (entry.getMailboxId ().cStr (), ==, "mailbox-inbox");
   g_assert_cmpstr (entry.getMailboxName ().cStr (), ==, "INBOX");
+  g_assert_cmpstr (entry.getMailboxGuid ().cStr (), ==,
+      "01890a5d-ac96-7000-8000-000000000001");
   g_assert_cmpstr (entry.getHierarchyDelimiter ().cStr (), ==, "/");
   g_assert_cmpstr (entry.getSpecialUse ().cStr (), ==, "\\Inbox");
   g_assert_true (entry.getSelectable ());

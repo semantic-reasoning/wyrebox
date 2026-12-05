@@ -619,6 +619,38 @@ test_missing_view_identity_is_busy (void)
     (void)g_remove (path);
 }
 
+/* Only entries LIST returns need an identity: hidden and shadowed ones not. */
+static void
+test_unlisted_entries_need_no_identity (void)
+{
+    g_autoptr (GError) error = NULL;
+    g_autofree gchar *path = prepare_catalog (
+        "DELETE FROM mailbox_identities WHERE namespace_id IN "
+        "('mb-hidden', 'view-hidden', 'view-conflict');");
+    g_autoptr (WyreboxDaemonMailboxCatalogDuckDB) catalog = NULL;
+    g_auto (WyreboxDaemonMailboxListRequest) request = { 0 };
+    g_auto (WyreboxDaemonMailboxListResult) result = { 0 };
+
+    catalog = wyrebox_daemon_mailbox_catalog_duckdb_new (path, &error);
+    g_assert_no_error (error);
+
+    g_assert_true (wyrebox_daemon_mailbox_list_request_init (&request,
+        "account-1", "", &error));
+    g_assert_no_error (error);
+    g_assert_true (wyrebox_daemon_mailbox_catalog_duckdb_list (NULL,
+        &request, &result, catalog, &error));
+    g_assert_no_error (error);
+    g_assert_cmpuint (wyrebox_daemon_mailbox_list_result_get_n_entries
+            (&result), ==, 9);
+    g_assert_cmpstr (find_entry (&result, "Shared")->mailbox_guid, ==,
+        GUID ("07"));
+
+    /* The shadowed view is still selectable by id, and needs one there. */
+    assert_select_error (catalog, "view-conflict", NULL, G_IO_ERROR_BUSY);
+
+    (void)g_remove (path);
+}
+
 /* not-found, ambiguous and not-selectable are reported before identity. */
 static void
 test_identity_checked_after_selector_errors (void)
@@ -721,6 +753,9 @@ main (int argc, char **argv)
     g_test_add_func ("/wyrebox/daemon/mailbox-catalog-duckdb/"
         "missing-view-identity-is-busy",
         test_missing_view_identity_is_busy);
+    g_test_add_func ("/wyrebox/daemon/mailbox-catalog-duckdb/"
+        "unlisted-entries-need-no-identity",
+        test_unlisted_entries_need_no_identity);
     g_test_add_func ("/wyrebox/daemon/mailbox-catalog-duckdb/"
         "identity-checked-after-selector-errors",
         test_identity_checked_after_selector_errors);

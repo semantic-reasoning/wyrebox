@@ -744,6 +744,8 @@ assert_mailbox_inbox_state (const DaemonRoot *daemon_root,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY);
     g_assert_cmpstr (select_result.mailbox_id, ==, mailbox_id);
     g_assert_cmpstr (select_result.mailbox_name, ==, "INBOX");
+    g_assert_true (wyrebox_mailbox_guid_text_is_valid
+            (select_result.mailbox_guid));
     g_assert_cmpuint (select_result.uid_validity, ==, 1);
     g_assert_cmpuint (select_result.uid_next, ==, uid_next);
     g_assert_cmpuint (select_result.message_count, ==, message_count);
@@ -2043,6 +2045,85 @@ test_wyreboxd_adopts_old_journal_once (void)
     g_assert_cmpstr (restarted, ==, identities);
 }
 
+/*
+ * LIST, SELECT and STATUS of account-1's INBOX; asserts all three report the
+ * same GUID and returns it.
+ */
+static char *
+inbox_guid_over_api (const DaemonRoot *daemon_root)
+{
+    g_auto (WyreboxDaemonMailboxSelectResult) status = { 0 };
+    g_auto (WyreboxDaemonMailboxSelectResult) select = { 0 };
+    g_auto (WyreboxDaemonMailboxListResult) list = { 0 };
+    const WyreboxDaemonMailboxListEntry *entry = NULL;
+    g_autoptr (GError) error = NULL;
+
+    g_assert_true (wyrebox_dovecot_daemon_client_get_mailbox_status (
+            daemon_root->socket_path, "account-1", "INBOX", &status, &error));
+    g_assert_no_error (error);
+    g_assert_true (wyrebox_dovecot_daemon_client_select_mailbox (
+            daemon_root->socket_path, "account-1", "INBOX", &select, &error));
+    g_assert_no_error (error);
+    g_assert_true (wyrebox_dovecot_daemon_client_list_mailboxes (
+            daemon_root->socket_path, "account-1", "", &list, &error));
+    g_assert_no_error (error);
+    g_assert_cmpuint (wyrebox_daemon_mailbox_list_result_get_n_entries
+            (&list), ==, 1);
+    entry = wyrebox_daemon_mailbox_list_result_get_entry (&list, 0);
+    g_assert_cmpstr (entry->mailbox_name, ==, "INBOX");
+
+    g_assert_true (wyrebox_mailbox_guid_text_is_valid (status.mailbox_guid));
+    g_assert_cmpstr (select.mailbox_guid, ==, status.mailbox_guid);
+    g_assert_cmpstr (entry->mailbox_guid, ==, status.mailbox_guid);
+    return g_strdup (status.mailbox_guid);
+}
+
+/*
+ * ADR 0008 item 11: the process whose startup adopts a mailbox of an older
+ * journal serves that GUID as soon as its socket accepts, with no delivery.
+ * The first run appends exactly the adoption record (pinned through the
+ * journal identities); a restart that only reads appends nothing.
+ */
+static void
+test_wyreboxd_status_returns_adopted_guid_after_startup (void)
+{
+    g_auto (DaemonRoot) daemon_root = { 0 };
+    g_autoptr (GSubprocess) subprocess = NULL;
+    g_autofree char *identities = NULL;
+    g_autofree char *expected = NULL;
+    g_autofree char *restarted = NULL;
+    g_autofree char *first = NULL;
+    g_autofree char *second = NULL;
+    g_autofree char *segment = NULL;
+    gsize first_length = 0;
+    gsize length = 0;
+
+    daemon_root_init (&daemon_root);
+    journal_delivery_offline (&daemon_root, "delivery-1", "account-1");
+
+    /* start_daemon returns once the socket accepts, i.e. after adoption. */
+    subprocess = start_daemon (&daemon_root);
+    first = inbox_guid_over_api (&daemon_root);
+    stop_daemon (subprocess);
+    g_clear_object (&subprocess);
+
+    identities = journal_identities (&daemon_root);
+    expected = g_strconcat ("account-1|inbox:account-1|", first, NULL);
+    g_assert_cmpstr (identities, ==, expected);
+    segment = read_segment (&daemon_root, &first_length);
+    g_clear_pointer (&segment, g_free);
+
+    subprocess = start_daemon (&daemon_root);
+    second = inbox_guid_over_api (&daemon_root);
+    stop_daemon (subprocess);
+    g_assert_cmpstr (second, ==, first);
+
+    segment = read_segment (&daemon_root, &length);
+    g_assert_cmpuint (length, ==, first_length);
+    restarted = journal_identities (&daemon_root);
+    g_assert_cmpstr (restarted, ==, identities);
+}
+
 static void
 test_wyreboxd_exits_dataerr_on_mailbox_guid_clash (void)
 {
@@ -2993,6 +3074,9 @@ main (int argc, char **argv)
         test_wyreboxd_live_delivery_mints_inbox_identity_once);
     g_test_add_func ("/daemon-api/wyreboxd/adopts-old-journal-once",
         test_wyreboxd_adopts_old_journal_once);
+    g_test_add_func ("/daemon-api/wyreboxd/"
+        "status-returns-adopted-guid-after-startup",
+        test_wyreboxd_status_returns_adopted_guid_after_startup);
     g_test_add_func ("/daemon-api/wyreboxd/exits-dataerr-on-mailbox-guid-clash",
         test_wyreboxd_exits_dataerr_on_mailbox_guid_clash);
     g_test_add_func ("/daemon-api/wyreboxd/"
