@@ -207,7 +207,18 @@ for IMAP serving. The selected-mailbox state includes at minimum:
 The mailbox GUID is the UUIDv7 minted by `wyreboxd` on a write path or at
 startup (`docs/adr/0008-daemon-minted-mailbox-guid.md`); LIST and SELECT never
 mint it. A mailbox whose identity is not yet materialized is a transient state
-reported as a temporary failure, not answered with a substitute GUID.
+reported as a temporary failure, not answered with a substitute GUID. A LIST
+that would return such a mailbox fails as a whole for the account with a
+temporary failure; it never omits the entry, because an omitted entry would
+look like a deleted mailbox. A LIST whose `namespacePrefix` excludes that
+mailbox still succeeds. STATUS returns the same response as SELECT and follows
+the same rule. A stored GUID that is not canonical lowercase UUIDv7 text is
+corrupt daemon state and is a permanent failure. The response carries the GUID
+as `mailboxGuid`; an empty `mailboxGuid` means the response came from a daemon
+that predates mailbox identities, and a reader treats it as a temporary
+failure rather than inventing a GUID. A reader that receives a non-empty value
+that is not a canonical UUIDv7 also treats it as a temporary failure (ADR 0008
+item 11).
 Specified by ADR 0008; implemented by issue #367 follow-ups.
 
 Additional Dovecot status fields, such as message counts, unseen counts,

@@ -71,6 +71,9 @@ For Dovecot-visible LIST, SELECT, fetch, search, flag, and keyword operations:
   tagged response text.
 - SELECT of a non-selectable hierarchy or container maps to Conflict as an
   operation-aware selection-state conflict, not success.
+- A mailbox whose daemon-minted GUID is not yet materialized makes LIST,
+  SELECT, and STATUS a temporary failure; a corrupt stored GUID is a permanent
+  failure (`docs/adr/0008-daemon-minted-mailbox-guid.md`).
 - No direct state fallback is consulted from API-level failures.
 
 ## Ambiguous Results
