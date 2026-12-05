@@ -225,6 +225,33 @@ def check_contracts() -> None:
     api = section_map(read(CONTRACTS / "core-daemon-api.md"))
     assert_section_matches(api, "## Mailbox List Select Operation Contract",
                            r"LIST and SELECT never mint")
+    assert_section_matches(api, "## Mailbox List Select Operation Contract",
+                           r"A LIST that would return such a mailbox fails "
+                           r"as a whole for the account with a temporary "
+                           r"failure; it never omits the entry")
+    assert_section_matches(api, "## Mailbox List Select Operation Contract",
+                           r"A LIST whose `namespacePrefix` excludes that "
+                           r"mailbox still succeeds")
+    assert_section_matches(api, "## Mailbox List Select Operation Contract",
+                           r"STATUS returns the same response as SELECT and "
+                           r"follows the same rule")
+    assert_section_matches(api, "## Mailbox List Select Operation Contract",
+                           r"not canonical lowercase UUIDv7 text is corrupt "
+                           r"daemon state and is a permanent failure")
+    assert_section_matches(api, "## Mailbox List Select Operation Contract",
+                           r"an empty `mailboxGuid` means the response came "
+                           r"from a daemon that predates mailbox identities, "
+                           r"and a reader treats it as a temporary failure "
+                           r"rather than inventing a GUID")
+    assert_section_matches(api, "## Mailbox List Select Operation Contract",
+                           r"A reader that receives a non-empty value that is "
+                           r"not a canonical UUIDv7 also treats it as a "
+                           r"temporary failure")
+    errors = section_map(read(CONTRACTS / "error-model.md"))
+    assert_section_matches(errors, "## Dovecot Visible Mapping",
+                           r"GUID is not yet materialized makes LIST, "
+                           r"SELECT, and STATUS a temporary failure; a "
+                           r"corrupt stored GUID is a permanent failure")
     assert_section_matches(api, "## Delivery Ingestion Operation Contract",
                            r"`MailboxIdentityAssigned`")
     assert_section_matches(api, "## Mail Event Stream Operation Contract",
