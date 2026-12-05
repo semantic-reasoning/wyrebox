@@ -25,7 +25,7 @@ test_mailbox_list_result_appends_inbox_entry (void)
     wyrebox_daemon_mailbox_list_result_init_empty (&result);
     g_assert_true (wyrebox_daemon_mailbox_list_result_append_entry (&result,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY,
-        "mailbox-inbox", "INBOX", "/", "\\Inbox", TRUE,
+        "mailbox-inbox", "INBOX", NULL, "/", "\\Inbox", TRUE,
         WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_HAS_NO_CHILDREN, &error));
     g_assert_no_error (error);
 
@@ -55,11 +55,13 @@ test_mailbox_list_result_deep_copies_entry_fields (void)
     char mailbox_name[] = "Projects";
     char hierarchy_delimiter[] = "/";
     char special_use[] = "\\Archive";
+    char mailbox_guid[] = "01890a5d-ac96-7000-8000-000000000001";
 
     wyrebox_daemon_mailbox_list_result_init_empty (&result);
     g_assert_true (wyrebox_daemon_mailbox_list_result_append_entry (&result,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY,
-        mailbox_id, mailbox_name, hierarchy_delimiter, special_use, TRUE,
+        mailbox_id, mailbox_name, mailbox_guid, hierarchy_delimiter,
+        special_use, TRUE,
         WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_HAS_CHILDREN, &error));
     g_assert_no_error (error);
 
@@ -67,8 +69,11 @@ test_mailbox_list_result_deep_copies_entry_fields (void)
     mailbox_name[0] = 'X';
     hierarchy_delimiter[0] = '.';
     special_use[1] = 'X';
+    mailbox_guid[0] = 'X';
 
     entry = wyrebox_daemon_mailbox_list_result_get_entry (&result, 0);
+    g_assert_cmpstr (entry->mailbox_guid, ==,
+        "01890a5d-ac96-7000-8000-000000000001");
     g_assert_cmpstr (entry->mailbox_id, ==, "mailbox-1");
     g_assert_cmpstr (entry->mailbox_name, ==, "Projects");
     g_assert_cmpstr (entry->hierarchy_delimiter, ==, "/");
@@ -85,7 +90,7 @@ test_mailbox_list_result_represents_virtual_mailbox (void)
     wyrebox_daemon_mailbox_list_result_init_empty (&result);
     g_assert_true (wyrebox_daemon_mailbox_list_result_append_entry (&result,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_VIRTUAL,
-        "view-project-a", "Projects/Project A", "/", NULL, TRUE,
+        "view-project-a", "Projects/Project A", NULL, "/", NULL, TRUE,
         WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_UNKNOWN, &error));
     g_assert_no_error (error);
 
@@ -109,7 +114,7 @@ test_mailbox_list_result_rejects_invalid_entry_fields (void)
     wyrebox_daemon_mailbox_list_result_init_empty (&result);
     g_assert_false (wyrebox_daemon_mailbox_list_result_append_entry (&result,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY,
-        "", "INBOX", "/", NULL, TRUE,
+        "", "INBOX", NULL, "/", NULL, TRUE,
         WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_UNKNOWN, &error));
     g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
     g_assert_cmpuint (wyrebox_daemon_mailbox_list_result_get_n_entries (
@@ -119,7 +124,7 @@ test_mailbox_list_result_rejects_invalid_entry_fields (void)
     g_clear_error (&error);
     g_assert_false (wyrebox_daemon_mailbox_list_result_append_entry (&result,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY,
-        "mailbox-inbox", "INBOX\n", "/", NULL, TRUE,
+        "mailbox-inbox", "INBOX\n", NULL, "/", NULL, TRUE,
         WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_UNKNOWN, &error));
     g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
     g_assert_cmpuint (wyrebox_daemon_mailbox_list_result_get_n_entries (
@@ -129,7 +134,7 @@ test_mailbox_list_result_rejects_invalid_entry_fields (void)
     g_clear_error (&error);
     g_assert_false (wyrebox_daemon_mailbox_list_result_append_entry (&result,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY,
-        "mailbox-inbox", "INBOX", "\n", NULL, TRUE,
+        "mailbox-inbox", "INBOX", NULL, "\n", NULL, TRUE,
         WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_UNKNOWN, &error));
     g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
     g_assert_cmpuint (wyrebox_daemon_mailbox_list_result_get_n_entries (
@@ -139,7 +144,7 @@ test_mailbox_list_result_rejects_invalid_entry_fields (void)
     g_clear_error (&error);
     g_assert_false (wyrebox_daemon_mailbox_list_result_append_entry (&result,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY,
-        "mailbox-inbox", "INBOX", "//", NULL, TRUE,
+        "mailbox-inbox", "INBOX", NULL, "//", NULL, TRUE,
         WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_UNKNOWN, &error));
     g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
     g_assert_cmpuint (wyrebox_daemon_mailbox_list_result_get_n_entries (
@@ -149,7 +154,7 @@ test_mailbox_list_result_rejects_invalid_entry_fields (void)
     g_clear_error (&error);
     g_assert_false (wyrebox_daemon_mailbox_list_result_append_entry (&result,
         (WyreboxDaemonMailboxListEntryKind)99,
-        "mailbox-inbox", "INBOX", "/", NULL, TRUE,
+        "mailbox-inbox", "INBOX", NULL, "/", NULL, TRUE,
         WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_UNKNOWN, &error));
     g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
     g_assert_cmpuint (wyrebox_daemon_mailbox_list_result_get_n_entries (
@@ -159,7 +164,7 @@ test_mailbox_list_result_rejects_invalid_entry_fields (void)
     g_clear_error (&error);
     g_assert_false (wyrebox_daemon_mailbox_list_result_append_entry (&result,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY,
-        "mailbox-inbox", "INBOX", "/", NULL, TRUE,
+        "mailbox-inbox", "INBOX", NULL, "/", NULL, TRUE,
         (WyreboxDaemonMailboxListChildState)99, &error));
     g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
     g_assert_cmpuint (wyrebox_daemon_mailbox_list_result_get_n_entries (
@@ -175,12 +180,12 @@ test_mailbox_list_entry_reinitializes (void)
 
     g_assert_true (wyrebox_daemon_mailbox_list_entry_init (&entry,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY,
-        "mailbox-1", "Archive", "/", "\\Archive", TRUE,
+        "mailbox-1", "Archive", NULL, "/", "\\Archive", TRUE,
         WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_HAS_NO_CHILDREN, &error));
     g_assert_no_error (error);
     g_assert_true (wyrebox_daemon_mailbox_list_entry_init (&entry,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_VIRTUAL,
-        "view-1", "Smart/Invoices", "/", NULL, FALSE,
+        "view-1", "Smart/Invoices", NULL, "/", NULL, FALSE,
         WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_HAS_CHILDREN, &error));
     g_assert_no_error (error);
 
@@ -202,13 +207,13 @@ test_mailbox_list_entry_failure_preserves_existing_contents (void)
 
     g_assert_true (wyrebox_daemon_mailbox_list_entry_init (&entry,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY,
-        "mailbox-1", "Archive", "/", "\\Archive", TRUE,
+        "mailbox-1", "Archive", NULL, "/", "\\Archive", TRUE,
         WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_HAS_NO_CHILDREN, &error));
     g_assert_no_error (error);
 
     g_assert_false (wyrebox_daemon_mailbox_list_entry_init (&entry,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_VIRTUAL,
-        "view-1", "Smart/Invoices", "//", NULL, FALSE,
+        "view-1", "Smart/Invoices", NULL, "//", NULL, FALSE,
         WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_HAS_CHILDREN, &error));
     g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
 
@@ -284,7 +289,7 @@ test_mailbox_list_result_projection_failure_preserves_existing_contents (void)
     wyrebox_daemon_mailbox_list_result_init_empty (&result);
     g_assert_true (wyrebox_daemon_mailbox_list_result_append_entry (&result,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_VIRTUAL,
-        "view-1", "Smart/Invoices", "/", NULL, TRUE,
+        "view-1", "Smart/Invoices", NULL, "/", NULL, TRUE,
         WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_UNKNOWN, &error));
     g_assert_no_error (error);
 
@@ -301,6 +306,39 @@ test_mailbox_list_result_projection_failure_preserves_existing_contents (void)
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_VIRTUAL);
     g_assert_cmpstr (entry->mailbox_id, ==, "view-1");
     g_assert_cmpstr (entry->mailbox_name, ==, "Smart/Invoices");
+}
+
+static void
+test_mailbox_list_entry_guid_is_optional_text (void)
+{
+    g_autoptr (GError) error = NULL;
+    g_auto (WyreboxDaemonMailboxListEntry) entry = { 0 };
+    g_auto (WyreboxDaemonMailboxListResult) result = { 0 };
+
+    /* A daemon without mailbox identities sends no GUID: stored as "". */
+    g_assert_true (wyrebox_daemon_mailbox_list_entry_init (&entry,
+        WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY, "mailbox-1", "Projects",
+        NULL, "/", NULL, TRUE, WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_UNKNOWN,
+        &error));
+    g_assert_no_error (error);
+    g_assert_cmpstr (entry.mailbox_guid, ==, "");
+
+    g_assert_false (wyrebox_daemon_mailbox_list_entry_init (&entry,
+        WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY, "mailbox-1", "Projects",
+        "guid\xff", "/", NULL, TRUE,
+        WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_UNKNOWN, &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_clear_error (&error);
+    g_assert_cmpstr (entry.mailbox_guid, ==, "");
+
+    wyrebox_daemon_mailbox_list_result_init_empty (&result);
+    g_assert_false (wyrebox_daemon_mailbox_list_result_append_entry (&result,
+        WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY, "mailbox-1", "Projects",
+        "guid\t", "/", NULL, TRUE,
+        WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_UNKNOWN, &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_assert_cmpuint (wyrebox_daemon_mailbox_list_result_get_n_entries
+            (&result), ==, 0);
 }
 
 int
@@ -334,6 +372,10 @@ main (int argc, char **argv)
     g_test_add_func ("/daemon-api/mailbox-list-result/"
         "projection-failure-preserves-existing-contents",
         test_mailbox_list_result_projection_failure_preserves_existing_contents);
+
+    g_test_add_func ("/daemon-api/mailbox-list-result/"
+        "entry-guid-is-optional-text",
+        test_mailbox_list_entry_guid_is_optional_text);
 
     return g_test_run ();
 }

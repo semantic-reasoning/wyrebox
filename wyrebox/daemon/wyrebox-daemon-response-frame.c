@@ -122,6 +122,7 @@ copy_mailbox_list_result (WyreboxDaemonMailboxListResult *dest,
 
         if (!wyrebox_daemon_mailbox_list_result_append_entry (dest,
             entry->kind, entry->mailbox_id, entry->mailbox_name,
+            entry->mailbox_guid,
             entry->hierarchy_delimiter, entry->special_use,
             entry->is_selectable, entry->child_state, error))
             return FALSE;
@@ -135,7 +136,8 @@ copy_mailbox_select_result (WyreboxDaemonMailboxSelectResult *dest,
     const WyreboxDaemonMailboxSelectResult *src, GError **error)
 {
     return wyrebox_daemon_mailbox_select_result_init (dest,
-               src->kind, src->mailbox_id, src->mailbox_name, src->uid_validity,
+               src->kind, src->mailbox_id, src->mailbox_name, src->mailbox_guid,
+               src->uid_validity,
                src->uid_next, src->message_count, error);
 }
 

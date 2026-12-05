@@ -530,6 +530,7 @@ append_fixture_mailbox_list (const WyreboxDaemonRequestIdentity *identity,
     wyrebox_daemon_mailbox_list_result_init_empty (out_result);
     return wyrebox_daemon_mailbox_list_result_append_entry (out_result,
                WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY, "inbox", "INBOX",
+               NULL,
                "/", NULL,
                TRUE, WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_UNKNOWN, error);
 }

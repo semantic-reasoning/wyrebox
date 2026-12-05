@@ -21,7 +21,7 @@ select_fixture_mailbox (const WyreboxDaemonRequestIdentity *identity,
     *was_called = TRUE;
     return wyrebox_daemon_mailbox_select_result_init (out_result,
                WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY,
-               "mailbox-inbox", "INBOX", 77, 42, 123, error);
+               "mailbox-inbox", "INBOX", NULL, 77, 42, 123, error);
 }
 
 static gboolean

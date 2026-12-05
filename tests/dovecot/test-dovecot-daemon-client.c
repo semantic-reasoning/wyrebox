@@ -169,7 +169,7 @@ init_stale_result (WyreboxDaemonMailboxSelectResult *result)
 
     g_assert_true (wyrebox_daemon_mailbox_select_result_init (result,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_VIRTUAL,
-        "stale-id", "stale-name", 1, 2, 0, &error));
+        "stale-id", "stale-name", NULL, 1, 2, 0, &error));
     g_assert_no_error (error);
 }
 
@@ -185,7 +185,7 @@ init_stale_list_result (WyreboxDaemonMailboxListResult *result)
     g_assert_true (wyrebox_daemon_mailbox_list_result_append_entry (result,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY,
         "stale-id",
-        "stale-name",
+        "stale-name", NULL,
         "/",
         NULL, TRUE, WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_UNKNOWN, &error));
     g_assert_no_error (error);
@@ -720,7 +720,7 @@ encode_mailbox_list_response (const char *request_id)
     g_assert_true (wyrebox_daemon_mailbox_list_result_append_entry (&list,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY,
         "mailbox-inbox",
-        "INBOX",
+        "INBOX", NULL,
         "/",
         "\\Inbox",
         TRUE,
@@ -729,7 +729,7 @@ encode_mailbox_list_response (const char *request_id)
     g_assert_true (wyrebox_daemon_mailbox_list_result_append_entry (&list,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_VIRTUAL,
         "view-projects",
-        "Projects",
+        "Projects", NULL,
         "/",
         NULL,
         FALSE, WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_HAS_CHILDREN, &error));
@@ -755,7 +755,7 @@ encode_mailbox_select_response (const char *request_id)
 
     g_assert_true (wyrebox_daemon_mailbox_select_result_init (&select,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_VIRTUAL,
-        "view-projects", "Projects", 77, 42, 7, &error));
+        "view-projects", "Projects", NULL, 77, 42, 7, &error));
     g_assert_no_error (error);
     g_assert_true (wyrebox_daemon_response_frame_init_mailbox_select (&frame,
         request_id, NULL, &select, &error));
@@ -1933,7 +1933,7 @@ test_dovecot_daemon_client_capnp_disabled_is_not_supported (void)
             (&list_result,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY,
         "stale-id",
-        "stale-name",
+        "stale-name", NULL,
         "/",
         NULL, TRUE, WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_UNKNOWN, &error));
     g_assert_no_error (error);

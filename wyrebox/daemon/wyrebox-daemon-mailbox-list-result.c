@@ -51,6 +51,23 @@ validate_optional_text (const char *value,
 }
 
 static gboolean
+validate_guid_text (const char *value, GError **error)
+{
+    if (value == NULL)
+        return TRUE;
+
+    if (!g_utf8_validate (value, -1, NULL)) {
+        g_set_error (error,
+            G_IO_ERROR,
+            G_IO_ERROR_INVALID_ARGUMENT,
+            "mailbox LIST mailbox_guid must be valid UTF-8");
+        return FALSE;
+    }
+
+    return validate_optional_text (value, "mailbox_guid", error);
+}
+
+static gboolean
 validate_hierarchy_delimiter (const char *value, GError **error)
 {
     if (value == NULL || *value == '\0') {
@@ -121,6 +138,7 @@ wyrebox_daemon_mailbox_list_entry_clear (WyreboxDaemonMailboxListEntry *entry)
 
     g_clear_pointer (&entry->mailbox_id, g_free);
     g_clear_pointer (&entry->mailbox_name, g_free);
+    g_clear_pointer (&entry->mailbox_guid, g_free);
     g_clear_pointer (&entry->hierarchy_delimiter, g_free);
     g_clear_pointer (&entry->special_use, g_free);
     entry->kind = WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY;
@@ -133,6 +151,7 @@ wyrebox_daemon_mailbox_list_entry_init (WyreboxDaemonMailboxListEntry *entry,
     WyreboxDaemonMailboxListEntryKind kind,
     const char *mailbox_id,
     const char *mailbox_name,
+    const char *mailbox_guid,
     const char *hierarchy_delimiter,
     const char *special_use,
     gboolean is_selectable,
@@ -152,6 +171,9 @@ wyrebox_daemon_mailbox_list_entry_init (WyreboxDaemonMailboxListEntry *entry,
     if (!validate_required_text (mailbox_name, "mailbox_name", error))
         return FALSE;
 
+    if (!validate_guid_text (mailbox_guid, error))
+        return FALSE;
+
     if (!validate_hierarchy_delimiter (hierarchy_delimiter, error))
         return FALSE;
 
@@ -164,6 +186,7 @@ wyrebox_daemon_mailbox_list_entry_init (WyreboxDaemonMailboxListEntry *entry,
     next.kind = kind;
     next.mailbox_id = g_strdup (mailbox_id);
     next.mailbox_name = g_strdup (mailbox_name);
+    next.mailbox_guid = g_strdup (mailbox_guid != NULL ? mailbox_guid : "");
     next.hierarchy_delimiter = g_strdup (hierarchy_delimiter);
     if (special_use != NULL && *special_use != '\0')
         next.special_use = g_strdup (special_use);
@@ -174,6 +197,7 @@ wyrebox_daemon_mailbox_list_entry_init (WyreboxDaemonMailboxListEntry *entry,
     *entry = next;
     next.mailbox_id = NULL;
     next.mailbox_name = NULL;
+    next.mailbox_guid = NULL;
     next.hierarchy_delimiter = NULL;
     next.special_use = NULL;
 
@@ -206,6 +230,7 @@ wyrebox_daemon_mailbox_list_result_append_entry (WyreboxDaemonMailboxListResult
     WyreboxDaemonMailboxListEntryKind kind,
     const char *mailbox_id,
     const char *mailbox_name,
+    const char *mailbox_guid,
     const char *hierarchy_delimiter,
     const char *special_use,
     gboolean is_selectable,
@@ -219,14 +244,15 @@ wyrebox_daemon_mailbox_list_result_append_entry (WyreboxDaemonMailboxListResult
     g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
 
     if (!wyrebox_daemon_mailbox_list_entry_init (&next, kind,
-        mailbox_id, mailbox_name, hierarchy_delimiter, special_use,
-        is_selectable, child_state, error))
+        mailbox_id, mailbox_name, mailbox_guid, hierarchy_delimiter,
+        special_use, is_selectable, child_state, error))
         return FALSE;
 
     entry = g_new0 (WyreboxDaemonMailboxListEntry, 1);
     *entry = next;
     next.mailbox_id = NULL;
     next.mailbox_name = NULL;
+    next.mailbox_guid = NULL;
     next.hierarchy_delimiter = NULL;
     next.special_use = NULL;
 
@@ -279,7 +305,7 @@ wyrebox_daemon_mailbox_list_result_init_from_delivery_projection
     if (projection->records->len > 0) {
         if (!wyrebox_daemon_mailbox_list_result_append_entry (&next,
             WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY,
-            "mailbox-inbox", "INBOX", "/", "\\Inbox", TRUE,
+            "mailbox-inbox", "INBOX", NULL, "/", "\\Inbox", TRUE,
             WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_HAS_NO_CHILDREN, error))
             return FALSE;
     }
