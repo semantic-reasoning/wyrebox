@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -8,6 +9,8 @@ import subprocess
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_PATH = REPO_ROOT / "wyrebox" / "wyrebox-daemon-api.capnp"
+V0_SCHEMA_PATH = (REPO_ROOT / "tests" / "daemon-api" / "fixtures" /
+                  "daemon-api-v0.capnp")
 CAPNP_OUTPUT_FLAG = "-ocapnp"
 
 REQUIRED_TOP_LEVEL = [
@@ -170,8 +173,26 @@ def assert_mailbox_list_response_fields(text: str) -> None:
             "specialUse @4 :Text;",
             "selectable @5 :Bool;",
             "childState @6 :MailboxListChildState;",
+            "mailboxGuid @7 :Text;",
         ],
         "mailbox LIST entry fields",
+    )
+
+    select_response_start = text.index("struct MailboxSelectResponse {")
+    select_response_end = text.index("\n}", select_response_start)
+    assert_contains_all(
+        text[select_response_start:select_response_end],
+        [
+            "requestId @0 :Text;",
+            "kind @1 :MailboxListEntryKind;",
+            "mailboxId @2 :Text;",
+            "mailboxName @3 :Text;",
+            "uidValidity @4 :UInt32;",
+            "uidNext @5 :UInt32;",
+            "messageCount @6 :UInt32;",
+            "mailboxGuid @7 :Text;",
+        ],
+        "mailbox SELECT response fields",
     )
     assert_contains_all(
         entry_kind,
@@ -195,6 +216,23 @@ def assert_mail_event_stream_request_fields(text: str) -> None:
         REQUIRED_MAIL_EVENT_STREAM_REQUEST_FIELDS,
         "mail event stream request fields",
     )
+
+
+def assert_v0_fixture_predates_mailbox_guid() -> None:
+    """The old-reader tests prove nothing once the frozen copy is synced."""
+    text = V0_SCHEMA_PATH.read_text(encoding="utf-8")
+    assert not re.search(r"^\s*mailboxGuid @", text, re.MULTILINE), (
+        "daemon-api-v0.capnp must stay frozen"
+    )
+    for struct, last in (("MailboxListEntry",
+                          "childState @6 :MailboxListChildState;"),
+                         ("MailboxSelectResponse",
+                          "messageCount @6 :UInt32;")):
+        start = text.index(f"struct {struct} {{")
+        body = text[start:text.index("\n}", start)]
+        assert body.rstrip().endswith(last), (
+            f"daemon-api-v0.capnp {struct} must end at its @6 field"
+        )
 
 
 def parse_args() -> argparse.Namespace:
@@ -279,6 +317,7 @@ def main() -> None:
     assert_contains_all(text, REQUIRED_STREAM_FIELDS, "stream/chunk fields")
     assert_mailbox_list_response_fields(text)
     assert_mail_event_stream_request_fields(text)
+    assert_v0_fixture_predates_mailbox_guid()
 
     forbidden = [term for term in FORBIDDEN_IMPLEMENTATION_TERMS if term in text]
     assert not forbidden, "schema contains forbidden terms: " + ", ".join(forbidden)

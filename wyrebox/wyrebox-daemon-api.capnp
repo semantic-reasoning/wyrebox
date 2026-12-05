@@ -104,6 +104,8 @@ struct MailboxListEntry {
   specialUse @4 :Text;
   selectable @5 :Bool;
   childState @6 :MailboxListChildState;
+  # The daemon-minted UUIDv7 GUID (ADR 0008); empty from an older daemon.
+  mailboxGuid @7 :Text;
 }
 
 enum MailboxListEntryKind {
@@ -137,6 +139,8 @@ struct MailboxSelectResponse {
   uidValidity @4 :UInt32;
   uidNext @5 :UInt32;
   messageCount @6 :UInt32;
+  # The daemon-minted UUIDv7 GUID (ADR 0008); empty from an older daemon.
+  mailboxGuid @7 :Text;
 }
 
 struct MessageFetchRequest {

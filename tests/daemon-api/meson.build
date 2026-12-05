@@ -493,6 +493,34 @@ if capnp_serialization_found
     include_directories: [daemon_api_capnp_schema_include],
   )
 
+  # A frozen copy of the pre-mailboxGuid schema, for old/new reader tests.
+  daemon_api_v0_capnp_schema = custom_target(
+    'daemon-api-v0-capnp-schema',
+    input: files('fixtures/daemon-api-v0.capnp'),
+    output: [
+      'daemon-api-v0.capnp.c++',
+      'daemon-api-v0.capnp.h',
+    ],
+    command: [
+      capnp_serialization_compiler,
+      'compile',
+      '-oc++:@OUTDIR@',
+      '--src-prefix=' + meson.current_source_dir() / 'fixtures',
+      '@INPUT@',
+    ],
+  )
+
+  daemon_capnp_compat_test = executable(
+    'test-daemon-capnp-compat',
+    [
+      'test-daemon-capnp-compat.cc',
+      daemon_api_capnp_schema,
+      daemon_api_v0_capnp_schema,
+    ],
+    dependencies: [wyrebox_dep, capnp_dep, kj_dep],
+    include_directories: [daemon_api_capnp_schema_include],
+  )
+
   daemon_capnp_uds_test = executable(
     'test-daemon-capnp-uds',
     [
@@ -691,4 +719,5 @@ if capnp_serialization_found
   test('daemon api capnp smoke', daemon_api_capnp_smoke_test)
   test('daemon capnp codec', daemon_api_capnp_codec_test)
   test('daemon capnp uds', daemon_capnp_uds_test)
+  test('daemon capnp compat', daemon_capnp_compat_test)
 endif
