@@ -261,7 +261,7 @@ append_list_rows (WyreboxDaemonMailboxCatalogDuckDB *catalog,
             child_state = WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_HAS_CHILDREN;
 
         if (!wyrebox_daemon_mailbox_list_result_append_entry (result,
-            kind, mailbox_id, mailbox_name, "/", NULL, is_selectable,
+            kind, mailbox_id, mailbox_name, NULL, "/", NULL, is_selectable,
             child_state, error))
             return FALSE;
     }
@@ -547,7 +547,7 @@ wyrebox_daemon_mailbox_catalog_duckdb_select (const
     return wyrebox_daemon_mailbox_select_result_init (out_result,
                row->kind,
                row->mailbox_id,
-               row->mailbox_name,
+               row->mailbox_name, NULL,
                row->uid_validity, row->uid_next, row->message_count, error);
 }
 

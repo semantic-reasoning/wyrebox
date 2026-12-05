@@ -146,11 +146,11 @@ append_fixture_mailboxes (const WyreboxDaemonRequestIdentity *identity,
     wyrebox_daemon_mailbox_list_result_init_empty (out_result);
     g_assert_true (wyrebox_daemon_mailbox_list_result_append_entry (out_result,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY,
-        "mailbox-inbox", "INBOX", "/", "\\Inbox", TRUE,
+        "mailbox-inbox", "INBOX", NULL, "/", "\\Inbox", TRUE,
         WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_HAS_NO_CHILDREN, error));
     g_assert_true (wyrebox_daemon_mailbox_list_result_append_entry (out_result,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_VIRTUAL,
-        "view-project-a", "Projects/Project A", "/", NULL, TRUE,
+        "view-project-a", "Projects/Project A", NULL, "/", NULL, TRUE,
         WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_UNKNOWN, error));
 
     return TRUE;
@@ -372,7 +372,7 @@ select_fixture_mailbox (const WyreboxDaemonRequestIdentity *identity,
 
     return wyrebox_daemon_mailbox_select_result_init (out_result,
                WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY,
-               "mailbox-inbox", "INBOX", 77, 42, 123, error);
+               "mailbox-inbox", "INBOX", NULL, 77, 42, 123, error);
 }
 
 static gboolean
@@ -393,7 +393,7 @@ status_fixture_mailbox (const WyreboxDaemonRequestIdentity *identity,
     *was_called = TRUE;
     return wyrebox_daemon_mailbox_select_result_init (out_result,
                WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY,
-               "mailbox-inbox", "INBOX", 77, 42, 123, error);
+               "mailbox-inbox", "INBOX", NULL, 77, 42, 123, error);
 }
 
 static void

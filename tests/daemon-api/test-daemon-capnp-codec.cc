@@ -492,7 +492,7 @@ select_mailbox_fixture (const WyreboxDaemonRequestIdentity *identity,
 
     return wyrebox_daemon_mailbox_select_result_init (out_result,
                WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY,
-               "mailbox-inbox", "INBOX", 77, 42, 123, error);
+               "mailbox-inbox", "INBOX", NULL, 77, 42, 123, error);
 }
 
 static gboolean
@@ -515,7 +515,7 @@ append_mailbox_fixture (const WyreboxDaemonRequestIdentity *identity,
     g_assert_true (wyrebox_daemon_mailbox_list_result_append_entry (out_result,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY,
         "mailbox-inbox",
-        "INBOX",
+        "INBOX", NULL,
         "/",
         NULL, TRUE, WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_UNKNOWN, error));
 
@@ -3391,7 +3391,7 @@ assert_response_bytes_encode_mailbox_list (void)
     g_assert_true (wyrebox_daemon_mailbox_list_result_append_entry (&result,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY,
         "mailbox-inbox",
-        "INBOX",
+        "INBOX", NULL,
         "/",
         "\\Inbox",
         TRUE,
@@ -3442,7 +3442,7 @@ assert_response_bytes_decode_mailbox_list_roundtrip (void)
     g_assert_true (wyrebox_daemon_mailbox_list_result_append_entry (&result,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY,
         "mailbox-inbox",
-        "INBOX",
+        "INBOX", NULL,
         "/",
         "\\Inbox",
         TRUE,
@@ -3451,7 +3451,7 @@ assert_response_bytes_decode_mailbox_list_roundtrip (void)
     g_assert_true (wyrebox_daemon_mailbox_list_result_append_entry (&result,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_VIRTUAL,
         "view-projects",
-        "Projects",
+        "Projects", NULL,
         "/",
         NULL,
         FALSE,
@@ -3513,7 +3513,7 @@ assert_response_bytes_encode_mailbox_select (void)
 
     g_assert_true (wyrebox_daemon_mailbox_select_result_init (&result,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_VIRTUAL,
-        "view-project-a", "Projects/Project A", 99, 1234, 56, &error));
+        "view-project-a", "Projects/Project A", NULL, 99, 1234, 56, &error));
     g_assert_no_error (error);
 
     g_assert_true (wyrebox_daemon_response_frame_init_mailbox_select (&response,
@@ -3566,7 +3566,7 @@ assert_response_bytes_decode_mailbox_select_roundtrip (void)
 
     g_assert_true (wyrebox_daemon_mailbox_select_result_init (&result,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_VIRTUAL,
-        "view-project-a", "Projects/Project A", 99, 1234, 56, &error));
+        "view-project-a", "Projects/Project A", NULL, 99, 1234, 56, &error));
     g_assert_no_error (error);
 
     g_assert_true (wyrebox_daemon_response_frame_init_mailbox_select (&response,
