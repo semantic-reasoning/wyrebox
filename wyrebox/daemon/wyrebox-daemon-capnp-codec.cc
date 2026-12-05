@@ -1331,7 +1331,8 @@ decode_mailbox_list_response (const ResponseFrame::Reader & response_frame,
         if (!wyrebox_daemon_mailbox_list_result_append_entry (&result,
             kind,
             entry.getMailboxId ().cStr (),
-            entry.getMailboxName ().cStr (), "",
+            entry.getMailboxName ().cStr (),
+            entry.getMailboxGuid ().cStr (),
             entry.getHierarchyDelimiter ().cStr (),
             entry.getSpecialUse ().cStr (),
             entry.getSelectable (), child_state, error))
@@ -1373,7 +1374,8 @@ decode_mailbox_select_response (const ResponseFrame::Reader & response_frame,
     if (!wyrebox_daemon_mailbox_select_result_init (&result,
         kind,
         response_select.getMailboxId ().cStr (),
-        response_select.getMailboxName ().cStr (), "",
+        response_select.getMailboxName ().cStr (),
+        response_select.getMailboxGuid ().cStr (),
         response_select.getUidValidity (),
         response_select.getUidNext (),
         response_select.getMessageCount (), error))
@@ -2817,6 +2819,8 @@ encode_mailbox_list_response (const WyreboxDaemonResponseFrame *response_frame,
                 NULL ? entry->special_use : "");
             encoded_entry.setSelectable (entry->is_selectable);
             encoded_entry.setChildState (encoded_child_state);
+            encoded_entry.setMailboxGuid (entry->mailbox_guid !=
+                NULL ? entry->mailbox_guid : "");
         }
 
         auto words = capnp::messageToFlatArray (response_builder);
@@ -2967,6 +2971,8 @@ encode_mailbox_select_response (const WyreboxDaemonResponseFrame
         response_select.setUidValidity (result->uid_validity);
         response_select.setUidNext (result->uid_next);
         response_select.setMessageCount (result->message_count);
+        response_select.setMailboxGuid (result->mailbox_guid !=
+            NULL ? result->mailbox_guid : "");
 
         auto words = capnp::messageToFlatArray (response_builder);
         auto bytes = words.asBytes ();

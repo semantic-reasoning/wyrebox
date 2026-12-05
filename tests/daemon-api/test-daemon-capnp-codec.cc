@@ -3442,7 +3442,7 @@ assert_response_bytes_decode_mailbox_list_roundtrip (void)
     g_assert_true (wyrebox_daemon_mailbox_list_result_append_entry (&result,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY,
         "mailbox-inbox",
-        "INBOX", NULL,
+        "INBOX", "01890a5d-ac96-7000-8000-000000000001",
         "/",
         "\\Inbox",
         TRUE,
@@ -3451,7 +3451,7 @@ assert_response_bytes_decode_mailbox_list_roundtrip (void)
     g_assert_true (wyrebox_daemon_mailbox_list_result_append_entry (&result,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_VIRTUAL,
         "view-projects",
-        "Projects", NULL,
+        "Projects", "01890a5d-ac96-7000-8000-000000000002",
         "/",
         NULL,
         FALSE,
@@ -3484,6 +3484,8 @@ assert_response_bytes_decode_mailbox_list_roundtrip (void)
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY);
     g_assert_cmpstr (entry->mailbox_id, ==, "mailbox-inbox");
     g_assert_cmpstr (entry->mailbox_name, ==, "INBOX");
+    g_assert_cmpstr (entry->mailbox_guid, ==,
+        "01890a5d-ac96-7000-8000-000000000001");
     g_assert_cmpstr (entry->hierarchy_delimiter, ==, "/");
     g_assert_cmpstr (entry->special_use, ==, "\\Inbox");
     g_assert_true (entry->is_selectable);
@@ -3496,6 +3498,8 @@ assert_response_bytes_decode_mailbox_list_roundtrip (void)
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_VIRTUAL);
     g_assert_cmpstr (entry->mailbox_id, ==, "view-projects");
     g_assert_cmpstr (entry->mailbox_name, ==, "Projects");
+    g_assert_cmpstr (entry->mailbox_guid, ==,
+        "01890a5d-ac96-7000-8000-000000000002");
     g_assert_cmpstr (entry->hierarchy_delimiter, ==, "/");
     g_assert_null (entry->special_use);
     g_assert_false (entry->is_selectable);
@@ -3566,7 +3570,8 @@ assert_response_bytes_decode_mailbox_select_roundtrip (void)
 
     g_assert_true (wyrebox_daemon_mailbox_select_result_init (&result,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_VIRTUAL,
-        "view-project-a", "Projects/Project A", NULL, 99, 1234, 56, &error));
+        "view-project-a", "Projects/Project A",
+        "01890a5d-ac96-7000-8000-000000000002", 99, 1234, 56, &error));
     g_assert_no_error (error);
 
     g_assert_true (wyrebox_daemon_response_frame_init_mailbox_select (&response,
@@ -3590,6 +3595,8 @@ assert_response_bytes_decode_mailbox_select_roundtrip (void)
     g_assert_cmpstr (decoded.mailbox_select.mailbox_id, ==, "view-project-a");
     g_assert_cmpstr (decoded.mailbox_select.mailbox_name, ==,
         "Projects/Project A");
+    g_assert_cmpstr (decoded.mailbox_select.mailbox_guid, ==,
+        "01890a5d-ac96-7000-8000-000000000002");
     g_assert_cmpuint (decoded.mailbox_select.uid_validity, ==, 99);
     g_assert_cmpuint (decoded.mailbox_select.uid_next, ==, 1234);
     g_assert_cmpuint (decoded.mailbox_select.message_count, ==, 56);

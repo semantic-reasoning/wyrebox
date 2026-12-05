@@ -62,6 +62,9 @@ typedef struct
     WyreboxDaemonErrorClass daemon_error_class;
 } FakeServer;
 
+#define INBOX_GUID "01890a5d-ac96-7000-8000-000000000001"
+#define VIEW_GUID "01890a5d-ac96-7000-8000-000000000002"
+
 static void
 remove_tree (const char *path)
 {
@@ -720,7 +723,7 @@ encode_mailbox_list_response (const char *request_id)
     g_assert_true (wyrebox_daemon_mailbox_list_result_append_entry (&list,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY,
         "mailbox-inbox",
-        "INBOX", NULL,
+        "INBOX", INBOX_GUID,
         "/",
         "\\Inbox",
         TRUE,
@@ -729,7 +732,7 @@ encode_mailbox_list_response (const char *request_id)
     g_assert_true (wyrebox_daemon_mailbox_list_result_append_entry (&list,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_VIRTUAL,
         "view-projects",
-        "Projects", NULL,
+        "Projects", VIEW_GUID,
         "/",
         NULL,
         FALSE, WYREBOX_DAEMON_MAILBOX_LIST_CHILD_STATE_HAS_CHILDREN, &error));
@@ -755,7 +758,7 @@ encode_mailbox_select_response (const char *request_id)
 
     g_assert_true (wyrebox_daemon_mailbox_select_result_init (&select,
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_VIRTUAL,
-        "view-projects", "Projects", NULL, 77, 42, 7, &error));
+        "view-projects", "Projects", VIEW_GUID, 77, 42, 7, &error));
     g_assert_no_error (error);
     g_assert_true (wyrebox_daemon_response_frame_init_mailbox_select (&frame,
         request_id, NULL, &select, &error));
@@ -938,6 +941,7 @@ test_dovecot_daemon_client_sends_select_and_returns_copy (void)
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_VIRTUAL);
     g_assert_cmpstr (result.mailbox_id, ==, "view-projects");
     g_assert_cmpstr (result.mailbox_name, ==, "Projects");
+    g_assert_cmpstr (result.mailbox_guid, ==, VIEW_GUID);
     g_assert_cmpuint (result.uid_validity, ==, 77);
     g_assert_cmpuint (result.uid_next, ==, 42);
     g_assert_cmpuint (result.message_count, ==, 7);
@@ -968,6 +972,7 @@ test_dovecot_daemon_client_sends_status_and_returns_copy (void)
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_VIRTUAL);
     g_assert_cmpstr (result.mailbox_id, ==, "view-projects");
     g_assert_cmpstr (result.mailbox_name, ==, "Projects");
+    g_assert_cmpstr (result.mailbox_guid, ==, VIEW_GUID);
     g_assert_cmpuint (result.uid_validity, ==, 77);
     g_assert_cmpuint (result.uid_next, ==, 42);
     g_assert_cmpuint (result.message_count, ==, 7);
@@ -1002,6 +1007,7 @@ test_dovecot_daemon_client_lists_mailboxes_and_returns_copy (void)
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY);
     g_assert_cmpstr (entry->mailbox_id, ==, "mailbox-inbox");
     g_assert_cmpstr (entry->mailbox_name, ==, "INBOX");
+    g_assert_cmpstr (entry->mailbox_guid, ==, INBOX_GUID);
     g_assert_cmpstr (entry->hierarchy_delimiter, ==, "/");
     g_assert_cmpstr (entry->special_use, ==, "\\Inbox");
     g_assert_true (entry->is_selectable);
@@ -1013,6 +1019,7 @@ test_dovecot_daemon_client_lists_mailboxes_and_returns_copy (void)
         WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_VIRTUAL);
     g_assert_cmpstr (entry->mailbox_id, ==, "view-projects");
     g_assert_cmpstr (entry->mailbox_name, ==, "Projects");
+    g_assert_cmpstr (entry->mailbox_guid, ==, VIEW_GUID);
     g_assert_cmpstr (entry->hierarchy_delimiter, ==, "/");
     g_assert_null (entry->special_use);
     g_assert_false (entry->is_selectable);
