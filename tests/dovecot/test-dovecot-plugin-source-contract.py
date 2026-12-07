@@ -8,6 +8,7 @@ import re
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PLUGIN_SOURCE = REPO_ROOT / "wyrebox" / "dovecot" / "wyrebox-dovecot-plugin.c"
+WYREBOX_MESON = REPO_ROOT / "wyrebox" / "meson.build"
 
 
 def require(pattern: str, text: str, what: str) -> None:
@@ -229,6 +230,48 @@ def check_mailbox_guid(text: str) -> None:
             "unopened mailbox GUID from a STATUS call")
 
 
+def meson_block(text: str, start: str) -> str:
+    """Returns the balanced (...) or [...] block that follows @start."""
+    index = text.find(start)
+    if index < 0:
+        raise AssertionError(f"plugin build contract failed: missing {start}")
+    open_index = index + len(start) - 1
+    pairs = {"(": ")", "[": "]"}
+    closer = pairs[text[open_index]]
+    depth = 0
+    for position in range(open_index, len(text)):
+        if text[position] == text[open_index]:
+            depth += 1
+        elif text[position] == closer:
+            depth -= 1
+            if depth == 0:
+                return text[open_index:position + 1]
+    raise AssertionError(f"plugin build contract failed: unbalanced {start}")
+
+
+def check_no_libchronoid(meson_text: str) -> None:
+    """ADR 0008: the plugin parses GUID text and never links libchronoid."""
+    module = meson_block(meson_text, "shared_module(")
+    forbid(r"chronoid", module, "libchronoid in the plugin module")
+    require(r"dependencies:\s*\[wyrebox_daemon_client_dep\]", module,
+            "plugin links only the daemon-client library")
+    for start in ("wyrebox_daemon_client_sources = files(",
+                  "wyrebox_daemon_client_link_deps = ["):
+        forbid(r"chronoid", meson_block(meson_text, start),
+               f"libchronoid in {start.split()[0]}")
+    for extra in re.findall(r"wyrebox_daemon_client_(?:sources|link_deps)"
+                            r"\s*\+=\s*\[[^\]]*\]", meson_text):
+        forbid(r"chronoid", extra, "libchronoid added to the client library")
+    sources = re.findall(r"'([^']+\.(?:c|cc))'",
+                         meson_block(meson_text,
+                                     "wyrebox_daemon_client_sources = files("))
+    for source in sources:
+        source_text = (WYREBOX_MESON.parent / source).read_text(
+            encoding="utf-8", errors="replace")
+        forbid(r"#include\s*[<\"]chronoid", source_text,
+               f"libchronoid header in client source {source}")
+
+
 def main() -> None:
     if not PLUGIN_SOURCE.is_file():
         raise SystemExit(f"plugin source not found: {PLUGIN_SOURCE}")
@@ -241,6 +284,7 @@ def main() -> None:
     check_list_driver(text)
     check_socket(text)
     check_mailbox_guid(text)
+    check_no_libchronoid(WYREBOX_MESON.read_text(encoding="utf-8"))
     print(f"Dovecot plugin source contract passed: {PLUGIN_SOURCE}")
 
 

@@ -28,15 +28,20 @@ FORBIDDEN_DEFINED_PREFIXES = (
     "wyrebox_duckdb_",
     "wyrebox_local_object_store",
     "wyrebox_journal_",
+    # ADR 0008: only wyreboxd mints GUIDs; the plugin parses text without
+    # libchronoid. The full symbol table also catches a static copy that
+    # --exclude-libs would hide from the dynamic table.
+    "chronoid_",
 )
 
 # RUNPATH entries that only appear when the plugin still links the full stack.
 FORBIDDEN_RUNPATH_TOKENS = (
     "duckdb",
     "wirelog",
+    "chronoid",
 )
 
-FORBIDDEN_NEEDED_RE = re.compile(r"libduckdb", re.IGNORECASE)
+FORBIDDEN_NEEDED_RE = re.compile(r"libduckdb|libchronoid", re.IGNORECASE)
 
 
 def derive_dovecot_module_name(module_path: Path) -> str:
@@ -181,7 +186,7 @@ def assert_no_full_stack_link_bleed(module_path: Path) -> None:
         name for name in needed if FORBIDDEN_NEEDED_RE.search(name))
     if duckdb_needed:
         raise AssertionError(
-            "Dovecot plugin must not DT_NEEDED DuckDB: " +
+            "Dovecot plugin must not DT_NEEDED DuckDB or libchronoid: " +
             ", ".join(duckdb_needed))
 
     forbidden_runpaths: list[str] = []
@@ -194,7 +199,8 @@ def assert_no_full_stack_link_bleed(module_path: Path) -> None:
     if forbidden_runpaths:
         raise AssertionError(
             "Dovecot plugin RUNPATH/RPATH must not reference full-stack "
-            "subprojects (duckdb/wirelog): " + "; ".join(forbidden_runpaths))
+            "subprojects (duckdb/wirelog/chronoid): " +
+            "; ".join(forbidden_runpaths))
 
     symbols = parse_dynamic_symbols(run_tool(nm, "--defined-only",
                                              str(module_path)))
