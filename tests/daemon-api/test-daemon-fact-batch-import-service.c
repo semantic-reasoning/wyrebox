@@ -363,74 +363,104 @@ test_fact_batch_import_service_handles_valid_batch (void)
     remove_tree (root);
 }
 
+#define VIEW_GUID(n) "01890a5d-ac96-7000-8000-00000000000" # n
+
+static gchar *
+generate_view_guid (gpointer user_data, GError **error)
+{
+    gint *counter = user_data;
+    gint value = g_atomic_int_add (counter, 1) + 1;
+
+    (void)error;
+    return g_strdup_printf ("01890a5d-ac96-7000-8000-%012x", value);
+}
+
 /*
- * The fact-mutation and batch-import paths write the Projects view without
- * minting its mailbox identity (#412), so SELECT is a temporary failure
- * until an identity row exists. Asserts that, then seeds the row the way
- * wyreboxd's derived-view refresh would, and returns its GUID; an existing
- * row's GUID is returned as stored. Fixing #412 must drop the BUSY assert.
+ * What wyreboxd must install before it configures the fact-mutation view
+ * path (#412): a minter and a delivery materialization, so the service gives
+ * each view its mailbox identity under the materialization lock.
+ */
+typedef struct
+{
+    char *object_root;
+    gint guid_counter;
+    WyreboxLocalObjectStore *object_store;
+    WyreboxDaemonDeliveryMaterialization *materialization;
+    WyreboxMailboxIdentityMinter *minter;
+} ViewMinting;
+
+static void
+view_minting_free (ViewMinting *minting)
+{
+    g_clear_object (&minting->minter);
+    if (minting->materialization != NULL)
+        wyrebox_daemon_delivery_materialization_stop (minting->materialization);
+    g_clear_object (&minting->materialization);
+    g_clear_object (&minting->object_store);
+    remove_tree (minting->object_root);
+    g_free (minting->object_root);
+    g_free (minting);
+}
+
+/* *INDENT-OFF* */
+G_DEFINE_AUTOPTR_CLEANUP_FUNC (ViewMinting, view_minting_free)
+/* *INDENT-ON* */
+
+static ViewMinting *
+view_minting_install (WyreboxDaemonFactMutationService *service,
+    WyreboxJournalWriter *writer, const char *journal_root,
+    const char *catalog_path)
+{
+    g_autoptr (GError) error = NULL;
+    ViewMinting *minting = g_new0 (ViewMinting, 1);
+
+    minting->object_root = g_dir_make_tmp ("wyrebox-view-minting-XXXXXX",
+            &error);
+    g_assert_no_error (error);
+    minting->object_store = wyrebox_local_object_store_new (
+        minting->object_root, &error);
+    g_assert_no_error (error);
+    minting->materialization = wyrebox_daemon_delivery_materialization_new (
+        catalog_path, journal_root, writer, minting->object_store, &error);
+    g_assert_no_error (error);
+    minting->minter = wyrebox_mailbox_identity_minter_new (journal_root,
+            writer, generate_view_guid, &minting->guid_counter, NULL, &error);
+    g_assert_no_error (error);
+    wyrebox_daemon_fact_mutation_service_set_view_identity (service,
+        minting->materialization,
+        wyrebox_daemon_mailbox_identity_mint_derived_view,
+        g_object_ref (minting->minter), g_object_unref);
+
+    return minting;
+}
+
+/*
+ * Returns the GUID of the Projects view's identity row, which the service
+ * wrote with the view.
  */
 static char *
-seed_projects_identity (const char *catalog_path, const char *account_id)
+projects_identity (const char *catalog_path, const char *account_id)
 {
     TestDuckdbFixture fixture = { 0 };
-    g_autofree char *guid = g_strdup_printf (
-        "01890a5d-ac96-7000-8000-%012x", g_str_hash (account_id));
-    g_autofree char *count_sql = g_strdup_printf (
-        "SELECT COUNT(*) FROM mailbox_identities WHERE account_id = '%s' "
-        "AND namespace_kind = 'derived_view' "
+    g_auto (duckdb_result) result = { 0 };
+    g_autofree char *sql = g_strdup_printf (
+        "SELECT mailbox_guid FROM mailbox_identities "
+        "WHERE account_id = '%s' AND namespace_kind = 'derived_view' "
         "AND namespace_id = 'view-projects';", account_id);
-    g_autofree char *insert_sql = NULL;
-    guint64 existing = 0;
+    char *stored = NULL;
+    char *guid = NULL;
 
     open_duckdb_fixture (catalog_path, &fixture);
-    existing = query_uint64 (fixture.connection, count_sql);
-    if (existing != 0) {
-        g_autofree char *guid_sql = g_strdup_printf (
-            "SELECT mailbox_guid FROM mailbox_identities "
-            "WHERE account_id = '%s' AND namespace_kind = 'derived_view' "
-            "AND namespace_id = 'view-projects';", account_id);
-        g_auto (duckdb_result) result = { 0 };
-        char *stored = NULL;
-
-        g_assert_cmpint (duckdb_query (fixture.connection, guid_sql,
-            &result), ==, DuckDBSuccess);
-        stored = duckdb_value_varchar (&result, 0, 0);
-        g_free (guid);
-        guid = g_strdup (stored);
-        duckdb_free (stored);
-        close_duckdb_fixture (&fixture);
-        return g_steal_pointer (&guid);
-    }
+    g_assert_cmpint (duckdb_query (fixture.connection, sql, &result), ==,
+        DuckDBSuccess);
+    g_assert_cmpuint (duckdb_row_count (&result), ==, 1);
+    stored = duckdb_value_varchar (&result, 0, 0);
+    guid = g_strdup (stored);
+    duckdb_free (stored);
+    duckdb_destroy_result (&result);
     close_duckdb_fixture (&fixture);
 
-    {
-        g_autoptr (GError) error = NULL;
-        g_autoptr (WyreboxDaemonMailboxCatalogDuckDB) catalog = NULL;
-        g_auto (WyreboxDaemonMailboxSelectRequest) request = { 0 };
-        g_auto (WyreboxDaemonMailboxSelectResult) result = { 0 };
-
-        catalog = wyrebox_daemon_mailbox_catalog_duckdb_new (catalog_path,
-                &error);
-        g_assert_no_error (error);
-        g_assert_true (wyrebox_daemon_mailbox_select_request_init (&request,
-            account_id, NULL, "Projects", &error));
-        g_assert_no_error (error);
-        g_assert_false (wyrebox_daemon_mailbox_catalog_duckdb_select (NULL,
-            &request, &result, catalog, &error));
-        g_assert_error (error, G_IO_ERROR, G_IO_ERROR_BUSY);
-    }
-
-    insert_sql = g_strdup_printf (
-        "INSERT INTO mailbox_identities (account_id, namespace_kind, "
-        "namespace_id, mailbox_guid, journal_offset, journal_sequence) "
-        "VALUES ('%s', 'derived_view', 'view-projects', '%s', 1, 1);",
-        account_id, guid);
-    open_duckdb_fixture (catalog_path, &fixture);
-    execute_sql (fixture.connection, insert_sql);
-    close_duckdb_fixture (&fixture);
-
-    return g_steal_pointer (&guid);
+    return guid;
 }
 
 static void
@@ -440,6 +470,7 @@ test_fact_batch_import_service_materializes_configured_wirelog_view (void)
         WYREBOX_JOURNAL_EVENT_FACT_INSERTED,
         WYREBOX_JOURNAL_EVENT_FACT_INSERTED,
         WYREBOX_JOURNAL_EVENT_DAEMON_AUDIT_RECORDED,
+        WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED,
         WYREBOX_JOURNAL_EVENT_DERIVED_VIEW_MEMBERSHIP_CHANGED,
         WYREBOX_JOURNAL_EVENT_DERIVED_VIEW_MEMBERSHIP_CHANGED,
     };
@@ -450,6 +481,7 @@ test_fact_batch_import_service_materializes_configured_wirelog_view (void)
     g_autoptr (GError) error = NULL;
     g_autoptr (WyreboxJournalWriter) writer = NULL;
     g_autoptr (WyreboxDaemonFactMutationService) service = NULL;
+    g_autoptr (ViewMinting) minting = NULL;
     g_autoptr (WyreboxDaemonMailboxCatalogDuckDB) catalog = NULL;
     g_auto (WyreboxDaemonFactMutationRequest) first = { 0 };
     g_auto (WyreboxDaemonFactMutationRequest) second = { 0 };
@@ -483,6 +515,7 @@ test_fact_batch_import_service_materializes_configured_wirelog_view (void)
     g_assert_no_error (error);
     service = wyrebox_daemon_fact_mutation_service_new (writer);
     g_assert_nonnull (service);
+    minting = view_minting_install (service, writer, root, catalog_path);
     g_assert_true
         (wyrebox_daemon_fact_mutation_service_configure_wirelog_derived_view
             (service, root, catalog_path, &error));
@@ -508,7 +541,7 @@ test_fact_batch_import_service_materializes_configured_wirelog_view (void)
         "AND namespace_kind = 'derived_view' "
         "AND namespace_id = 'view-projects';"), ==, 3);
 
-    guid = seed_projects_identity (catalog_path, "account-2");
+    guid = projects_identity (catalog_path, "account-2");
     catalog = wyrebox_daemon_mailbox_catalog_duckdb_new (catalog_path, &error);
     g_assert_no_error (error);
     g_assert_nonnull (catalog);
@@ -526,18 +559,11 @@ test_fact_batch_import_service_materializes_configured_wirelog_view (void)
     g_assert_cmpuint (result.uid_next, ==, 3);
     g_assert_cmpuint (result.message_count, ==, 2);
 
+    g_clear_pointer (&catalog, wyrebox_daemon_mailbox_catalog_duckdb_free);
+    g_clear_object (&service);
+    g_clear_pointer (&minting, view_minting_free);
     remove_tree (root);
     remove_catalog_path (catalog_path);
-}
-
-static gchar *
-generate_view_guid (gpointer user_data, GError **error)
-{
-    gint *counter = user_data;
-    gint value = g_atomic_int_add (counter, 1) + 1;
-
-    (void)error;
-    return g_strdup_printf ("01890a5d-ac96-7000-8000-%012x", value);
 }
 
 static void
@@ -551,17 +577,13 @@ test_fact_batch_import_service_mints_identity_for_new_view (void)
         WYREBOX_JOURNAL_EVENT_DERIVED_VIEW_MEMBERSHIP_CHANGED,
         WYREBOX_JOURNAL_EVENT_DERIVED_VIEW_MEMBERSHIP_CHANGED,
     };
-    g_autofree char *base =
+    g_autofree char *root =
         g_dir_make_tmp ("wyrebox-fact-batch-identity-XXXXXX", NULL);
-    g_autofree char *root = g_build_filename (base, "journal", NULL);
-    g_autofree char *object_root = g_build_filename (base, "objects", NULL);
     g_autofree char *catalog_path = create_catalog_path ();
     g_autoptr (GError) error = NULL;
     g_autoptr (WyreboxJournalWriter) writer = NULL;
-    g_autoptr (WyreboxLocalObjectStore) object_store = NULL;
-    g_autoptr (WyreboxDaemonDeliveryMaterialization) materialization = NULL;
-    g_autoptr (WyreboxMailboxIdentityMinter) minter = NULL;
     g_autoptr (WyreboxDaemonFactMutationService) service = NULL;
+    g_autoptr (ViewMinting) minting = NULL;
     g_autoptr (WyreboxDaemonMailboxCatalogDuckDB) catalog = NULL;
     g_auto (WyreboxDaemonFactMutationRequest) first = { 0 };
     g_auto (WyreboxDaemonFactMutationRequest) second = { 0 };
@@ -571,9 +593,8 @@ test_fact_batch_import_service_mints_identity_for_new_view (void)
     g_auto (WyreboxDaemonMailboxSelectRequest) request = { 0 };
     g_auto (WyreboxDaemonMailboxSelectResult) result = { 0 };
     const WyreboxDaemonFactMutationRequest *entries[] = { &first, &second };
-    gint guid_counter = 0;
 
-    g_assert_nonnull (base);
+    g_assert_nonnull (root);
     seed_materialization_catalog (catalog_path, "account-2");
     g_assert_true (wyrebox_daemon_fact_mutation_request_init (&first,
         WYREBOX_DAEMON_FACT_MUTATION_INSERT,
@@ -594,18 +615,8 @@ test_fact_batch_import_service_mints_identity_for_new_view (void)
 
     writer = wyrebox_journal_writer_new (root, &error);
     g_assert_no_error (error);
-    object_store = wyrebox_local_object_store_new (object_root, &error);
-    g_assert_no_error (error);
-    materialization = wyrebox_daemon_delivery_materialization_new (
-        catalog_path, root, writer, object_store, &error);
-    g_assert_no_error (error);
-    minter = wyrebox_mailbox_identity_minter_new (root, writer,
-            generate_view_guid, &guid_counter, NULL, &error);
-    g_assert_no_error (error);
     service = wyrebox_daemon_fact_mutation_service_new (writer);
-    wyrebox_daemon_fact_mutation_service_set_view_identity (service,
-        materialization, wyrebox_daemon_mailbox_identity_mint_derived_view,
-        g_object_ref (minter), g_object_unref);
+    minting = view_minting_install (service, writer, root, catalog_path);
     g_assert_true
         (wyrebox_daemon_fact_mutation_service_configure_wirelog_derived_view
             (service, root, catalog_path, &error));
@@ -616,7 +627,7 @@ test_fact_batch_import_service_mints_identity_for_new_view (void)
     g_assert_no_error (error);
     g_assert_cmpint (frame.kind, ==, WYREBOX_DAEMON_RESPONSE_FRAME_SUCCESS);
     assert_journal_events_after_audit (root, expected, G_N_ELEMENTS (expected));
-    g_assert_cmpint (guid_counter, ==, 1);
+    g_assert_cmpint (minting->guid_counter, ==, 1);
 
     /* SELECT works without seeding an identity. */
     catalog = wyrebox_daemon_mailbox_catalog_duckdb_new (catalog_path, &error);
@@ -627,16 +638,13 @@ test_fact_batch_import_service_mints_identity_for_new_view (void)
     g_assert_true (wyrebox_daemon_mailbox_catalog_duckdb_select (NULL, &request,
         &result, catalog, &error));
     g_assert_no_error (error);
-    g_assert_cmpstr (result.mailbox_guid, ==,
-        "01890a5d-ac96-7000-8000-000000000001");
+    g_assert_cmpstr (result.mailbox_guid, ==, VIEW_GUID (1));
     g_assert_cmpuint (result.message_count, ==, 2);
 
     g_clear_pointer (&catalog, wyrebox_daemon_mailbox_catalog_duckdb_free);
     g_clear_object (&service);
-    g_clear_object (&minter);
-    wyrebox_daemon_delivery_materialization_stop (materialization);
-    g_clear_object (&materialization);
-    remove_tree (base);
+    g_clear_pointer (&minting, view_minting_free);
+    remove_tree (root);
     remove_catalog_path (catalog_path);
 }
 
