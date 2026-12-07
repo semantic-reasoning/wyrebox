@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "array.h"
+#include "guid.h"
 #include "imap-match.h"
 #include "ioloop.h"
 #include "index-mail.h"
@@ -20,10 +21,12 @@
 #include "mailbox-tree.h"
 #include "module-dir.h"
 #include "seq-range-array.h"
+#include "str-sanitize.h"
 #include "wyrebox-daemon-mailbox-list-result.h"
 #include "wyrebox-daemon-mailbox-select-result.h"
 #include "wyrebox-daemon-message-append-request.h"
 #include "wyrebox-dovecot-daemon-client.h"
+#include "wyrebox-mailbox-guid-text.h"
 
 #include <gio/gio.h>
 
@@ -59,6 +62,14 @@ struct wyrebox_dovecot_mailbox
     gboolean writable;
     /* Open already loaded SELECT+UID map; first sync reuses it. */
     gboolean pending_open_state;
+    /*
+     * GUID from one STATUS call while the mailbox is not open. Only a GUID
+     * that converted successfully is cached; failures are retried. Mailbox
+     * rename and delete are unsupported, so the GUID cannot change for the
+     * lifetime of this struct.
+     */
+    guid_128_t status_guid;
+    gboolean have_status_guid;
 };
 
 struct wyrebox_dovecot_transaction
@@ -1635,12 +1646,83 @@ wyrebox_dovecot_mailbox_rename (struct mailbox *src, struct mailbox *dest)
     return wyrebox_dovecot_mailbox_not_possible (src);
 }
 
+/*
+ * Converts the daemon's canonical UUIDv7 text into a Dovecot GUID (ADR 0008).
+ * Dovecot's parser also accepts braces, missing hyphens, and uppercase, so the
+ * canonical text check runs first. Every failure sets a temporary mailbox
+ * error and returns -1: mailbox_get_metadata() asserts that a successful
+ * GUID lookup never returns an empty GUID.
+ */
+static int
+wyrebox_dovecot_guid_from_daemon_text (struct mailbox *box, const char *text,
+    guid_128_t guid_r)
+{
+    if (text == NULL || *text == '\0') {
+        e_error (box->event, "WyreBox daemon reported no GUID for mailbox "
+            "%s; upgrade wyreboxd", box->vname);
+        mail_storage_set_error (box->storage, MAIL_ERROR_UNAVAILABLE,
+            "WyreBox mailbox identity is unavailable");
+        return -1;
+    }
+
+    if (!wyrebox_mailbox_guid_text_is_valid (text) ||
+        guid_128_from_uuid_string (text, guid_r) < 0 ||
+        (guid_r[6] >> 4) != 7 || (guid_r[8] & 0xc0) != 0x80 ||
+        guid_128_is_empty (guid_r)) {
+        mailbox_set_critical (box,
+            "WyreBox daemon reported an invalid mailbox GUID: %s",
+            str_sanitize (text, 64));
+        return -1;
+    }
+
+    return 0;
+}
+
+/*
+ * An open mailbox uses the GUID from its SELECT result. Otherwise, as for
+ * STATUS (X-GUID), one STATUS call supplies it and the result is cached.
+ */
+static int
+wyrebox_dovecot_mailbox_get_guid (struct mailbox *box, guid_128_t guid_r)
+{
+    struct wyrebox_dovecot_mailbox *wbox =
+        (struct wyrebox_dovecot_mailbox *)box;
+    struct wyrebox_dovecot_storage *storage =
+        (struct wyrebox_dovecot_storage *)box->storage;
+    g_auto (WyreboxDaemonMailboxSelectResult) status = { 0 };
+    g_autoptr (GError) error = NULL;
+
+    if (box->opened) {
+        return wyrebox_dovecot_guid_from_daemon_text (box,
+                   wbox->state.select_result.mailbox_guid, guid_r);
+    }
+
+    if (!wbox->have_status_guid) {
+        if (!wyrebox_dovecot_daemon_client_get_mailbox_status (
+                storage->socket_path, storage->account_identity, box->vname,
+                &status, &error)) {
+            wyrebox_dovecot_mailbox_set_daemon_error (box, "mailbox STATUS",
+                error);
+            return -1;
+        }
+        if (wyrebox_dovecot_guid_from_daemon_text (box, status.mailbox_guid,
+            wbox->status_guid) < 0) {
+            return -1;
+        }
+        wbox->have_status_guid = TRUE;
+    }
+
+    guid_128_copy (guid_r, wbox->status_guid);
+    return 0;
+}
+
 static int
 wyrebox_dovecot_mailbox_get_metadata (struct mailbox *box,
     enum mailbox_metadata_items items, struct mailbox_metadata *metadata_r)
 {
     if ((items & MAILBOX_METADATA_GUID) != 0) {
-        mail_generate_guid_128_hash (box->vname, metadata_r->guid);
+        if (wyrebox_dovecot_mailbox_get_guid (box, metadata_r->guid) < 0)
+            return -1;
         items &= ENUM_NEGATE (MAILBOX_METADATA_GUID);
     }
 
