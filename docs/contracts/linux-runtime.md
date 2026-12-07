@@ -106,8 +106,7 @@ Before the socket opens, `wyreboxd` also adopts mailbox GUIDs: it appends a
 `MailboxIdentityAssigned` record for every mailbox and derived view that has
 none, logs the adoption, and runs a catch-up pass that applies them. If that
 pass fails, startup fails. Later restarts adopt nothing
-(`docs/adr/0008-daemon-minted-mailbox-guid.md`). Specified by ADR 0008;
-implemented by issue #367 follow-ups.
+(`docs/adr/0008-daemon-minted-mailbox-guid.md`).
 
 Delivery materialization for an account held under
 `docs/adr/0003-delivery-materialization-isolation.md` may remain incomplete
@@ -234,8 +233,7 @@ Startup exit codes:
   written by a newer one, for example a journal holding
   `MailboxIdentityAssigned` (stop reason `unknown-event-type`). The journal is
   not corrupt: do not truncate it. Start the newer release again; downgrade
-  after that point is not supported (ADR 0008). Specified by ADR 0008;
-  implemented by issue #367 follow-ups.
+  after that point is not supported (ADR 0008).
 - `EX_TEMPFAIL` (75) means a failure that may clear by itself, such as another
   process holding the catalog open, an I/O error, a raw object that exists
   but cannot be read (`failed to read raw object`), or an object store that
@@ -461,10 +459,11 @@ Upgrading to a release with daemon-minted mailbox GUIDs
 (`docs/adr/0008-daemon-minted-mailbox-guid.md`): upgrade and restart `wyreboxd`
 before the Dovecot plugin. The first start adopts a GUID for every existing
 mailbox and derived view automatically, and the GUID Dovecot reports changes
-once from the name hash to the minted value. Downgrading `wyreboxd` after that
-start is not supported: the older daemon exits with 65 on the migrated catalog
-or the new journal record, and the journal must not be "repaired" by truncating
-it. Specified by ADR 0008; implemented by issue #367 follow-ups.
+once from the name hash to the minted value. Mailbox attributes (IMAP
+METADATA) that Dovecot keeps in an attribute dictionary under the old GUID are
+not carried over. Downgrading `wyreboxd` after that start is not supported: the
+older daemon exits with 65 on the migrated catalog or the new journal record,
+and the journal must not be "repaired" by truncating it.
 
 `--initialize-storage` exits with 0 when storage is initialized or already
 was, 75 when a root looks unmounted (only one side holds data, or only the

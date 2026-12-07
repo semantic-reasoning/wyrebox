@@ -44,8 +44,7 @@ Stable identifiers at contract level are:
 - `membership_id`: one mailbox view membership instance.
 - `mailbox_guid`: the UUIDv7 GUID `wyreboxd` minted for one ordinary mailbox or
   virtual view; it is never reused
-  (`docs/adr/0008-daemon-minted-mailbox-guid.md`). Specified by ADR 0008;
-  implemented by issue #367 follow-ups.
+  (`docs/adr/0008-daemon-minted-mailbox-guid.md`).
 
 Messages reference immutable objects by immutable `object_id`.
 `object_id` is the immutable content-based object key produced by the object-store
@@ -96,8 +95,7 @@ and views:
   `mailbox_uid_state` by account, namespace kind, and either
   `mailboxes.mailbox_id` or `derived_views.view_id`, with a unique
   `mailbox_guid` and the `MailboxIdentityAssigned` journal position. A row
-  exists only after an identity was minted. Specified by ADR 0008; implemented
-  by issue #367 follow-ups.
+  exists only after an identity was minted.
 - `message_flags`: mailbox-scoped flags materialized from canonical mutation
   records.
 - `message_keywords`: mailbox-scoped keywords materialized from canonical
@@ -183,7 +181,7 @@ applicable.
 
 Replay must converge on equivalent `objects`, `messages`, `mailbox_memberships`,
 `accounts`, `mailboxes`, `derived_views`, `message_flags`, `message_keywords`,
-`mailbox_uid_state`, `mailbox_identities` (once ADR 0008 is implemented),
+`mailbox_uid_state`, `mailbox_identities`,
 `message_facts`, `message_fact_extractions`,
 `derived_view_memberships`, and
 `schema_metadata` content for the same accepted journal prefix.

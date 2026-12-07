@@ -51,7 +51,7 @@ Each ordinary mailbox has a mailbox GUID: a UUIDv7 minted once by `wyreboxd`,
 journaled, and exposed to Dovecot as the mailbox GUID. It does not depend on
 the hierarchy name, differs between accounts, survives restart, catalog
 rebuild, and rename, and is never reused for another mailbox or a recreated
-mailbox. Specified by ADR 0008; implemented by issue #367 follow-ups.
+mailbox.
 
 ## Virtual Mailbox Identity
 
@@ -63,8 +63,7 @@ the UID namespace of an ordinary mailbox.
 
 Each virtual mailbox has its own mailbox GUID under the same rules as an
 ordinary mailbox; it is minted when the view first appears and is preserved when
-the catalog is rebuilt. Specified by ADR 0008; implemented by issue #367
-follow-ups.
+the catalog is rebuilt.
 
 Virtual mailbox membership is derived from WyreBox or Wirelog state and exposed
 through the same storage model as ordinary mailbox membership. Dovecot's

@@ -136,7 +136,6 @@ steps are complete:
 When the account INBOX has no mailbox GUID yet, `wyreboxd` first appends a
 durable `MailboxIdentityAssigned` record; if that append fails, the delivery
 is a temporary failure (`docs/adr/0008-daemon-minted-mailbox-guid.md`).
-Specified by ADR 0008; implemented by issue #367 follow-ups.
 
 The delivery ingestion success response includes a durable receipt with both
 `journal_offset` and `journal_sequence`, letting the caller and logs correlate
@@ -219,7 +218,19 @@ that predates mailbox identities, and a reader treats it as a temporary
 failure rather than inventing a GUID. A reader that receives a non-empty value
 that is not a canonical UUIDv7 also treats it as a temporary failure (ADR 0008
 item 11).
-Specified by ADR 0008; implemented by issue #367 follow-ups.
+
+The Dovecot plugin reports this GUID as the mailbox GUID (IMAP
+`STATUS (X-GUID)`): from the SELECT response of an open mailbox, otherwise from
+one STATUS request per mailbox object. It never derives a GUID from the
+mailbox name. An empty `mailboxGuid` makes the GUID request fail with
+`NO [UNAVAILABLE]`, and a non-canonical one with `NO [SERVERBUG]`; both are
+temporary. Only GUID requests fail. With the plugin configured as in
+`tests/dovecot/test-dovecot-imap-real-daemon.c`, `LIST ... RETURN (STATUS
+(X-GUID))` completes without STATUS lines for the affected mailboxes, and LIST,
+STATUS without `X-GUID`, SELECT, FETCH, STORE, COPY, APPEND, SEARCH, and
+EXPUNGE keep working. Other Dovecot components that read the mailbox GUID, such
+as full-text search, replication, or doveadm lookups by GUID, may fail
+temporarily for the affected mailbox.
 
 Additional Dovecot status fields, such as message counts, unseen counts,
 highest MODSEQ, special-use attributes, subscription state, or namespace policy
@@ -537,8 +548,7 @@ RFC 5322 that cannot be parsed for required metadata is `permanent failure`.
 APPEND to an account INBOX that has not yet been materialized resolves the
 INBOX identity the same way delivery materialization does; it does not require
 a prior CREATE. When that INBOX has no mailbox GUID yet, APPEND first appends
-its `MailboxIdentityAssigned` record, as delivery does. Specified by ADR 0008;
-implemented by issue #367 follow-ups.
+its `MailboxIdentityAssigned` record, as delivery does.
 
 MULTIAPPEND (several messages in one IMAP APPEND) is not atomic: each message
 is its own durable request. A partial commit-time failure may leave earlier
