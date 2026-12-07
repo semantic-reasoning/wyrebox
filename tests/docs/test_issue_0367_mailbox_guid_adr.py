@@ -105,7 +105,8 @@ def check_adr() -> None:
                            r"before it inserts their `derived_views` rows")
     assert_section_matches(sections, decision,
                            r"Catch-up replay writes the row; derived-view "
-                           r"refresh also writes the identical row early")
+                           r"materialization also writes the identical row "
+                           r"early")
     assert_section_matches(sections, decision,
                            r"wrote early \(item 9\) is the row replay would "
                            r"write, so replay finds the key present and "
@@ -127,29 +128,49 @@ def check_adr() -> None:
                            r"\(item 5\), every derived-view materializer "
                            r"operation")
     assert_section_matches(sections, decision,
-                           r"Derived-view refresh takes the materialization "
-                           r"lock, opens its DuckDB transaction, and then "
-                           r"takes the mint mutex and the append lock")
+                           r"Lock order is the request-router route lock "
+                           r"\(ADR 0006\)")
+    assert_section_matches(sections, decision,
+                           r"Derived-view refresh and the fact-mutation view "
+                           r"materialization take the materialization lock, "
+                           r"open their DuckDB transaction, and then take the "
+                           r"mint mutex and the append lock")
+    assert_section_matches(sections, decision,
+                           r"`wyrebox_daemon_delivery_materialization_"
+                           r"run_exclusive\(\)` only after its fact and audit "
+                           r"records are appended")
     assert_section_matches(sections, decision,
                            r"only a caller whose operations are serialized "
                            r"with catch-up replay may install it")
     assert_section_matches(sections, decision,
-                           r"fact-mutation view materialization runs on a "
-                           r"dispatcher thread without that lock, so its "
-                           r"materializer stays unhooked")
-    assert_section_matches(sections, decision, r"issue #412")
+                           r"`wyrebox_daemon_fact_mutation_service_set_view_"
+                           r"identity\(\)`, which then runs that "
+                           r"materialization under the materialization lock")
     assert_section_matches(sections, decision,
-                           r"or a DuckDB transaction, while holding the mint "
-                           r"mutex")
+                           r"a view the fact-mutation path writes first gets "
+                           r"its identity in the same DuckDB transaction as "
+                           r"its `derived_views` row")
+    assert_section_matches(sections, decision,
+                           r"`wyreboxd` does not configure the fact-mutation "
+                           r"view path today and must install the function "
+                           r"before it does")
+    assert not re.search(r"unhooked|issue #412", sections[decision]), (
+        "ADR 0008 still describes the fact-mutation path as unhooked (#412)"
+    )
+    assert_section_matches(sections, decision,
+                           r"Nothing takes the route lock, the "
+                           r"materialization lock, `connection_mutex`, or a "
+                           r"DuckDB transaction while holding the mint mutex")
     assert_section_matches(sections, decision,
                            r"if it is also a configured Wirelog view, or at "
-                           r"startup adoption; `wyreboxd` does not configure "
-                           r"this path today")
+                           r"startup adoption")
     assert_section_matches(sections, decision,
                            r"apply the identity once its record exists\. A "
-                           r"view row written by the unhooked fact-mutation "
-                           r"path \(item 5\) has no record until the next "
-                           r"Wirelog refresh of that view or startup adoption")
+                           r"view row written by a fact-mutation service "
+                           r"without the identity function \(item 5\), which "
+                           r"`wyreboxd` never configures, has no record until "
+                           r"the next Wirelog refresh of that view or startup "
+                           r"adoption")
     assert_section_matches(sections, decision,
                            r"adoption covers views it did not refresh: views "
                            r"no longer configured and views of held accounts")
