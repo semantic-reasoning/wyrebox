@@ -89,7 +89,7 @@ if capnp_serialization_found
 
   dovecot_imap_real_daemon_test = executable(
     'test-dovecot-imap-real-daemon',
-    'test-dovecot-imap-real-daemon.c',
+    ['test-dovecot-imap-real-daemon.c', 'wyrebox-test-guid-relay.c'],
     dependencies: [wyrebox_dep, wyrebox_test_daemon_dep],
   )
   dovecot_master = find_program(
