@@ -19,6 +19,10 @@ struct _WyreboxDaemonFactMutationService
     WyreboxDaemonFactMutationCommitFunc commit_hook;
     gpointer commit_hook_data;
     GDestroyNotify commit_hook_data_destroy;
+    WyreboxDaemonDeliveryMaterialization *view_identity_materialization;
+    WyreboxDerivedViewIdentityFunc view_identity_func;
+    gpointer view_identity_data;
+    GDestroyNotify view_identity_data_destroy;
 };
 
 static const char *configured_derived_view_id = "view-projects";
@@ -118,6 +122,9 @@ wyrebox_daemon_fact_mutation_service_finalize (GObject *object)
     g_clear_object (&self->journal_writer);
     if (self->commit_hook_data_destroy != NULL)
         self->commit_hook_data_destroy (self->commit_hook_data);
+    g_clear_object (&self->view_identity_materialization);
+    if (self->view_identity_data_destroy != NULL)
+        self->view_identity_data_destroy (self->view_identity_data);
 
     G_OBJECT_CLASS (wyrebox_daemon_fact_mutation_service_parent_class)->finalize
         (object);
@@ -196,6 +203,31 @@ register_default_derived_view_if_needed
 
     return wyrebox_daemon_derived_view_catalog_register_definition
                (self->derived_view_catalog, &definition, error);
+}
+
+void
+wyrebox_daemon_fact_mutation_service_set_view_identity (
+    WyreboxDaemonFactMutationService *self,
+    WyreboxDaemonDeliveryMaterialization *materialization,
+    WyreboxDerivedViewIdentityFunc func, gpointer user_data,
+    GDestroyNotify destroy)
+{
+    gpointer old_data = NULL;
+    GDestroyNotify old_destroy = NULL;
+
+    g_return_if_fail (WYREBOX_IS_DAEMON_FACT_MUTATION_SERVICE (self));
+    g_return_if_fail (WYREBOX_IS_DAEMON_DELIVERY_MATERIALIZATION (
+            materialization));
+    g_return_if_fail (func != NULL);
+
+    old_data = self->view_identity_data;
+    old_destroy = self->view_identity_data_destroy;
+    g_set_object (&self->view_identity_materialization, materialization);
+    self->view_identity_func = func;
+    self->view_identity_data = user_data;
+    self->view_identity_data_destroy = destroy;
+    if (old_destroy != NULL)
+        old_destroy (old_data);
 }
 
 gboolean
@@ -385,29 +417,23 @@ filter_facts_for_scope (GPtrArray *facts, const char *scope_id, GError **error)
 }
 
 static gboolean
-materialize_configured_derived_views (WyreboxDaemonFactMutationService *self,
-    const char *scope_id, GError **error)
+materialize_derived_views (WyreboxDaemonFactMutationService *self,
+    const char *scope_id, guint n_definitions, GError **error)
 {
     g_autoptr (WyreboxDerivedViewMaterializer) materializer = NULL;
     g_autoptr (GPtrArray) facts = NULL;
     g_autoptr (GPtrArray) scoped_facts = NULL;
     g_autoptr (GPtrArray) changes = NULL;
-    guint n_definitions = 0;
-
-    g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
-
-    if (self->derived_view_catalog_path == NULL)
-        return TRUE;
-
-    n_definitions = wyrebox_daemon_derived_view_catalog_get_n_definitions
-            (self->derived_view_catalog);
-    if (n_definitions == 0)
-        return TRUE;
 
     materializer = wyrebox_derived_view_materializer_new_duckdb
             (self->derived_view_catalog_path, error);
     if (materializer == NULL)
         return FALSE;
+
+    if (self->view_identity_func != NULL) {
+        wyrebox_derived_view_materializer_set_identity_func (materializer,
+            self->view_identity_func, self->view_identity_data, NULL);
+    }
 
     facts = wyrebox_fact_journal_snapshot_load_active
             (self->derived_view_journal_root_dir, error);
@@ -451,6 +477,55 @@ materialize_configured_derived_views (WyreboxDaemonFactMutationService *self,
     }
 
     return TRUE;
+}
+
+typedef struct
+{
+    WyreboxDaemonFactMutationService *self;
+    const char *scope_id;
+    guint n_definitions;
+} MaterializeDerivedViews;
+
+static gboolean
+materialize_derived_views_exclusive (gpointer user_data, GError **error)
+{
+    MaterializeDerivedViews *request = user_data;
+
+    return materialize_derived_views (request->self, request->scope_id,
+               request->n_definitions, error);
+}
+
+/*
+ * With a view identity function, runs under the materialization lock so the
+ * identities it mints follow the ADR 0008 lock order.
+ */
+static gboolean
+materialize_configured_derived_views (WyreboxDaemonFactMutationService *self,
+    const char *scope_id, GError **error)
+{
+    MaterializeDerivedViews request = { 0 };
+    guint n_definitions = 0;
+
+    g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
+
+    if (self->derived_view_catalog_path == NULL)
+        return TRUE;
+
+    n_definitions = wyrebox_daemon_derived_view_catalog_get_n_definitions
+            (self->derived_view_catalog);
+    if (n_definitions == 0)
+        return TRUE;
+
+    if (self->view_identity_func == NULL)
+        return materialize_derived_views (self, scope_id, n_definitions,
+                   error);
+
+    request.self = self;
+    request.scope_id = scope_id;
+    request.n_definitions = n_definitions;
+    return wyrebox_daemon_delivery_materialization_run_exclusive (
+        self->view_identity_materialization,
+        materialize_derived_views_exclusive, &request, error);
 }
 
 static void
