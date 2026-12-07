@@ -2,6 +2,8 @@
 
 #include <glib-object.h>
 
+#include "wyrebox-mailbox-guid-text.h"
+
 /*
  * Namespace of a mailbox identity key, as in mailbox_uid_state.
  *
@@ -23,7 +25,7 @@ typedef enum
  * @namespace_kind: whether @namespace_id is a mailbox_id or a view_id.
  * @namespace_id: the mailbox_id or view_id; non-empty.
  * @mailbox_guid: canonical lowercase UUIDv7 text, see
- *   wyrebox_mailbox_guid_text_is_valid().
+ *   wyrebox_mailbox_guid_text_is_valid() in wyrebox-mailbox-guid-text.h.
  *
  * The payload carries no mailbox name, so it never goes stale on rename.
  *
@@ -54,14 +56,6 @@ G_BEGIN_DECLS
  */
 const char *wyrebox_mailbox_identity_namespace_kind_to_string (
     WyreboxMailboxIdentityNamespaceKind kind);
-
-/*
- * Returns TRUE when @text is canonical UUIDv7 text: exactly 36 characters,
- * hyphens at offsets 8, 13, 18, and 23, lowercase hexadecimal elsewhere,
- * version 7, and the RFC 9562 variant (8, 9, a, or b at offset 19). The nil
- * and max UUIDs are rejected. Does not use libchronoid. @text may be NULL.
- */
-gboolean wyrebox_mailbox_guid_text_is_valid (const char *text);
 
 void wyrebox_mailbox_identity_assigned_payload_clear (
     WyreboxMailboxIdentityAssignedPayload *payload);

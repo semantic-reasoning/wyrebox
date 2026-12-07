@@ -28,6 +28,7 @@ wyrebox_daemon_client_sources = files(
   'daemon/wyrebox-daemon-fact-batch-import-request.c',
   'daemon/wyrebox-daemon-mail-event-stream-request.c',
   'daemon/wyrebox-daemon-wirelog-predicate-query-request.c',
+  'daemon/wyrebox-mailbox-guid-text.c',
   'dovecot/wyrebox-dovecot-daemon-client.c',
 )
 

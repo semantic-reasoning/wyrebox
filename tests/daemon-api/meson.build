@@ -466,6 +466,12 @@ daemon_frame_io_test = executable(
   dependencies: [wyrebox_dep],
 )
 
+mailbox_guid_text_test = executable(
+  'test-mailbox-guid-text',
+  'test-mailbox-guid-text.c',
+  dependencies: [wyrebox_daemon_client_dep],
+)
+
 daemon_uds_client_test = executable(
   'test-daemon-uds-client',
   'test-daemon-uds-client.c',
@@ -715,6 +721,7 @@ test('daemon connection server', daemon_connection_server_test)
 test('daemon request adapter', daemon_request_adapter_test)
 test('daemon frame io', daemon_frame_io_test)
 test('daemon uds client', daemon_uds_client_test)
+test('mailbox guid text', mailbox_guid_text_test)
 if capnp_serialization_found
   test('daemon api capnp smoke', daemon_api_capnp_smoke_test)
   test('daemon capnp codec', daemon_api_capnp_codec_test)
