@@ -770,6 +770,26 @@ wyrebox_daemon_delivery_materialization_list_derived_views (
     return ok;
 }
 
+gboolean
+wyrebox_daemon_delivery_materialization_run_exclusive (
+    WyreboxDaemonDeliveryMaterialization *self,
+    WyreboxDaemonDeliveryMaterializationExclusiveFunc func, gpointer user_data,
+    GError **error)
+{
+    gboolean ok = FALSE;
+
+    g_return_val_if_fail (WYREBOX_IS_DAEMON_DELIVERY_MATERIALIZATION (self),
+        FALSE);
+    g_return_val_if_fail (func != NULL, FALSE);
+    g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
+
+    g_mutex_lock (&self->lock);
+    ok = func (user_data, error);
+    g_mutex_unlock (&self->lock);
+
+    return ok;
+}
+
 void
 wyrebox_daemon_delivery_materialization_stop (
     WyreboxDaemonDeliveryMaterialization *self)

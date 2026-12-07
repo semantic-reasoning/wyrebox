@@ -1240,6 +1240,132 @@ test_list_derived_views_returns_every_row (Fixture *fixture,
     g_assert_cmpstr (key->mailbox_id, ==, "view-2");
 }
 
+static gboolean
+exclusive_returns (gpointer user_data, GError **error)
+{
+    gboolean *ran = user_data;
+
+    (void)error;
+    *ran = TRUE;
+    return TRUE;
+}
+
+static gboolean
+exclusive_fails (gpointer user_data, GError **error)
+{
+    (void)user_data;
+    g_set_error (error, G_IO_ERROR, G_IO_ERROR_BUSY, "exclusive failure");
+    return FALSE;
+}
+
+static void
+test_run_exclusive_propagates_result (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (WyreboxDaemonDeliveryMaterialization) materialization = NULL;
+    g_autoptr (GError) error = NULL;
+    gboolean ran = FALSE;
+
+    materialization = new_materialization (fixture, fixture->catalog_path);
+    g_assert_true (wyrebox_daemon_delivery_materialization_run_exclusive (
+            materialization, exclusive_returns, &ran, &error));
+    g_assert_no_error (error);
+    g_assert_true (ran);
+
+    g_assert_false (wyrebox_daemon_delivery_materialization_run_exclusive (
+            materialization, exclusive_fails, NULL, &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_BUSY);
+    g_clear_error (&error);
+
+    /* A failed function still releases the lock. */
+    ran = FALSE;
+    g_assert_true (wyrebox_daemon_delivery_materialization_run_exclusive (
+            materialization, exclusive_returns, &ran, &error));
+    g_assert_no_error (error);
+    g_assert_true (ran);
+}
+
+typedef struct
+{
+    WyreboxDaemonDeliveryMaterialization *materialization;
+    GThread *contender;
+    GMutex mutex;
+    GCond cond;
+    gboolean contender_started;
+    gint contender_done;
+    gboolean done_while_held;
+} ExclusiveContention;
+
+static gpointer
+contend_for_lock (gpointer user_data)
+{
+    ExclusiveContention *contention = user_data;
+    g_autoptr (GPtrArray) mailboxes = NULL;
+    g_autoptr (GError) error = NULL;
+
+    g_mutex_lock (&contention->mutex);
+    contention->contender_started = TRUE;
+    g_cond_signal (&contention->cond);
+    g_mutex_unlock (&contention->mutex);
+
+    g_assert_true (wyrebox_daemon_delivery_materialization_list_mailboxes (
+            contention->materialization, &mailboxes, &error));
+    g_assert_no_error (error);
+    g_atomic_int_set (&contention->contender_done, 1);
+
+    return NULL;
+}
+
+static gboolean
+exclusive_with_contender (gpointer user_data, GError **error)
+{
+    ExclusiveContention *contention = user_data;
+
+    (void)error;
+    contention->contender = g_thread_new ("contender", contend_for_lock,
+            contention);
+
+    g_mutex_lock (&contention->mutex);
+    while (!contention->contender_started)
+        g_cond_wait (&contention->cond, &contention->mutex);
+    g_mutex_unlock (&contention->mutex);
+
+    /*
+     * Give the contender time to run. With the lock held it cannot finish,
+     * so this only weakens detection and never fails a correct build.
+     */
+    g_usleep (50 * G_TIME_SPAN_MILLISECOND);
+    contention->done_while_held =
+        g_atomic_int_get (&contention->contender_done) != 0;
+
+    return TRUE;
+}
+
+static void
+test_run_exclusive_serializes_with_locked_operations (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (WyreboxDaemonDeliveryMaterialization) materialization = NULL;
+    g_autoptr (GError) error = NULL;
+    ExclusiveContention contention = { 0 };
+
+    materialization = new_materialization (fixture, fixture->catalog_path);
+    contention.materialization = materialization;
+    g_mutex_init (&contention.mutex);
+    g_cond_init (&contention.cond);
+
+    g_assert_true (wyrebox_daemon_delivery_materialization_run_exclusive (
+            materialization, exclusive_with_contender, &contention, &error));
+    g_assert_no_error (error);
+    g_assert_false (contention.done_while_held);
+
+    g_thread_join (g_steal_pointer (&contention.contender));
+    g_assert_cmpint (g_atomic_int_get (&contention.contender_done), ==, 1);
+
+    g_cond_clear (&contention.cond);
+    g_mutex_clear (&contention.mutex);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -1257,6 +1383,16 @@ main (int argc, char **argv)
     g_test_add ("/daemon/delivery-materialization/list-derived-views",
         Fixture, NULL, (void (*)(Fixture *, gconstpointer)) fixture_set_up,
         test_list_derived_views_returns_every_row,
+        (void (*)(Fixture *, gconstpointer)) fixture_tear_down);
+    g_test_add ("/daemon/delivery-materialization/"
+        "run-exclusive-propagates-result",
+        Fixture, NULL, (void (*)(Fixture *, gconstpointer)) fixture_set_up,
+        test_run_exclusive_propagates_result,
+        (void (*)(Fixture *, gconstpointer)) fixture_tear_down);
+    g_test_add ("/daemon/delivery-materialization/"
+        "run-exclusive-serializes-with-locked-operations",
+        Fixture, NULL, (void (*)(Fixture *, gconstpointer)) fixture_set_up,
+        test_run_exclusive_serializes_with_locked_operations,
         (void (*)(Fixture *, gconstpointer)) fixture_tear_down);
 
     g_test_add ("/daemon/delivery-materialization/"

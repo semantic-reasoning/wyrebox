@@ -202,6 +202,36 @@ gboolean wyrebox_daemon_delivery_materialization_list_derived_views (
     GPtrArray **out_views,
     GError **error);
 
+/*
+ * Work run by wyrebox_daemon_delivery_materialization_run_exclusive() with
+ * the internal lock held. Returns FALSE with @error set on failure.
+ */
+typedef gboolean (*WyreboxDaemonDeliveryMaterializationExclusiveFunc) (
+    gpointer user_data,
+    GError **error);
+
+/*
+ * Runs @func under the internal lock, so it is serialized with catch-up
+ * passes, retries, and the other locked operations, and returns its result.
+ * The lock is released before returning.
+ *
+ * Use it for catalog writes made outside a pass that must not interleave with
+ * one, for example a derived-view materialization that mints mailbox
+ * identities (ADR 0008). The lock is not recursive: @func must not call back
+ * into the service, and this must not be called from a refresh, extract, or
+ * exclusive function. In the ADR 0008 lock order this lock comes after the
+ * daemon mutation route lock, which the caller may hold, and before every
+ * other lock: the caller must not hold a DuckDB transaction or connection
+ * mutex, the journal writer's append lock, or a mailbox identity minter's mint
+ * lock. @func may open a DuckDB transaction and then take the mint lock and the
+ * append lock, in that order.
+ */
+gboolean wyrebox_daemon_delivery_materialization_run_exclusive (
+    WyreboxDaemonDeliveryMaterialization *self,
+    WyreboxDaemonDeliveryMaterializationExclusiveFunc func,
+    gpointer user_data,
+    GError **error);
+
 gboolean wyrebox_daemon_delivery_materialization_is_retry_pending (
     WyreboxDaemonDeliveryMaterialization *self);
 
