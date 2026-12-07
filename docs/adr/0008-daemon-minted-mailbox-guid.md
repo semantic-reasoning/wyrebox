@@ -64,41 +64,52 @@ that the storage ID is the only UUIDv7 that `wyreboxd` generates.
    identity, rebuilt from the journal at startup, and one mint mutex. Minting
    checks the registry, appends through `wyrebox_journal_writer_append_guarded`
    (the payload callback returns `NULL` when the key already exists), and then
-   records the key, all under the mint mutex. The UUID generator is an
-   injected function: only `wyreboxd-main.c` wires `chronoid_uuidv7_new`, and
-   tests inject a deterministic generator. Concurrent first deliveries
-   serialize on the mint mutex; a Postfix retry finds the key present.
-   Lock order is the delivery materialization lock
-   (`WyreboxDaemonDeliveryMaterialization.lock`), then the APPEND service's
-   DuckDB `connection_mutex` where that path holds it, then the mint mutex,
-   then the journal append lock. Derived-view refresh takes the
-   materialization lock, opens its DuckDB transaction, and then takes the mint
-   mutex and the append lock. Nothing takes either of the first two, or a
-   DuckDB transaction, while holding the mint mutex, and the guarded callback
-   does not read the durable end. The derived-view materializer mints through
-   an injected identity hook; only a caller whose operations are serialized
-   with catch-up replay may install it, because the hook's row is written on
-   the materializer's own connection while catch-up writes the same table.
+   records the key, all under the mint mutex. The UUID generator is an injected
+   function: only `wyreboxd-main.c` wires `chronoid_uuidv7_new`, and tests
+   inject a deterministic generator. Concurrent first deliveries serialize on
+   the mint mutex; a Postfix retry finds the key present. Lock order is the
+   request-router route lock (ADR 0006), which mutating requests such as
+   delivery, APPEND, and fact mutation hold, then the delivery materialization
+   lock (`WyreboxDaemonDeliveryMaterialization.lock`), then the APPEND
+   service's DuckDB `connection_mutex` where that path holds it, then the mint
+   mutex, then the journal append lock. Nothing takes the route lock while
+   holding a later lock. Derived-view refresh and the fact-mutation view
+   materialization take the materialization lock, open their DuckDB
+   transaction, and then take the mint mutex and the append lock; the
+   fact-mutation service enters the materialization lock through
+   `wyrebox_daemon_delivery_materialization_run_exclusive()` only after its
+   fact and audit records are appended on the request path. Nothing takes the
+   route lock, the materialization lock, `connection_mutex`, or a DuckDB
+   transaction while holding the mint mutex, and the guarded callback does not
+   read the durable end. The derived-view materializer mints through an
+   injected identity hook; only a caller whose operations are serialized with
+   catch-up replay may install it, because the hook's row is written on the
+   materializer's own connection while catch-up writes the same table.
 
 5. **Minting happens only on write paths and at startup.** Mint points are
    delivery (the shared pipe and LMTP ingestion path), APPEND to a destination
    that has no identity (an account's never-materialized INBOX, or a mailbox
-   that predates adoption), derived-view refresh, startup adoption, and a
-   future CREATE.
-   Derived-view minting is tied to the single `derived_views` insert site in
-   the derived-view materializer, through its identity hook (item 4).
-   `wyreboxd` installs the hook only on the Wirelog views' materializer, whose
-   refresh runs under the materialization lock. The fact-mutation view
-   materialization runs on a dispatcher thread without that lock, so its
-   materializer stays unhooked and does not mint. A view row it writes first
-   gets its identity at the next Wirelog refresh of that view, if it is also a
-   configured Wirelog view, or at startup adoption; `wyreboxd` does not
-   configure this path today (issue #412). The delivery and APPEND key uses the
-   same INBOX resolution helper as delivery materialization, so the minted key
-   always matches the materialized `mailbox_id`. COPY and MOVE never mint
-   because their destination must already exist. LIST, SELECT, and STATUS never
-   mint, and the delivery materializer never mints, so replay stays
-   deterministic.
+   that predates adoption), derived-view materialization (Wirelog refresh or
+   fact mutation), startup adoption, and a future CREATE. Derived-view minting
+   is tied to the single `derived_views` insert site in the derived-view
+   materializer, through its identity hook (item 4). `wyreboxd` installs the
+   hook on the Wirelog views' materializer, whose refresh runs under the
+   materialization lock. The fact-mutation service installs it on its view
+   materialization through
+   `wyrebox_daemon_fact_mutation_service_set_view_identity()`, which then runs
+   that materialization under the materialization lock (item 4), so a view the
+   fact-mutation path writes first gets its identity in the same DuckDB
+   transaction as its `derived_views` row. The function cannot be removed once
+   installed. `wyreboxd` does not configure the fact-mutation view path today
+   and must install the function before it does. A fact-mutation service
+   configured without it, as some tests do, does not mint; a view row it writes
+   first gets its identity at the next Wirelog refresh of that view, if it is
+   also a configured Wirelog view, or at startup adoption. The delivery and
+   APPEND key uses the same INBOX resolution helper as delivery
+   materialization, so the minted key always matches the materialized
+   `mailbox_id`. COPY and MOVE never mint because their destination must
+   already exist. LIST, SELECT, and STATUS never mint, and the delivery
+   materializer never mints, so replay stays deterministic.
 
 6. **Derived views mint when the registry lacks the key, never because
    DuckDB lacks a row.** After a catalog rebuild every `derived_views` row is
@@ -110,9 +121,9 @@ that the storage ID is the only UUIDv7 that `wyreboxd` generates.
    `mailbox_guid` as `NOT NULL UNIQUE`, and records the journal offset and
    sequence of the identity record. A row exists only once an identity was
    minted, so no in-place backfill or `mailboxes` / `derived_views` rebuild is
-   needed. Catch-up replay writes the row; derived-view refresh also writes
-   the identical row early, as item 9 describes, and nothing else writes the
-   table. `mailbox_id` and the `inbox:<account>` spelling do not change,
+   needed. Catch-up replay writes the row; derived-view materialization also
+   writes the identical row early, as item 9 describes, and nothing else writes
+   the table. `mailbox_id` and the `inbox:<account>` spelling do not change,
    because committed journal records reference them. Schema version 13 adds
    only this table and preserves the checkpoint.
 
@@ -145,8 +156,9 @@ that the storage ID is the only UUIDv7 that `wyreboxd` generates.
    row is therefore a transient state: the read path writes nothing and reports
    a temporary failure rather than a substitute GUID, and the materializer's
    own catch-up and retry apply the identity once its record exists. A view row
-   written by the unhooked fact-mutation path (item 5) has no record until the
-   next Wirelog refresh of that view or startup adoption (issue #412).
+   written by a fact-mutation service without the identity function (item 5),
+   which `wyreboxd` never configures, has no record until the next Wirelog
+   refresh of that view or startup adoption.
 
 10. **Automatic startup adoption.** After the first catch-up `wyreboxd`
     appends an identity for every key without one: existing `mailboxes` and
