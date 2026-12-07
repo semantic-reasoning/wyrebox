@@ -1,7 +1,11 @@
 #include "wyrebox-daemon-fact-mutation-service.h"
 #include "wyrebox-daemon-audit-payload.h"
 #include "wyrebox-daemon-mailbox-catalog-duckdb.h"
+#include "wyrebox-daemon-mailbox-identity-adoption.h"
+#include "wyrebox-duckdb-shared.h"
 #include "wyrebox-journal-reader.h"
+#include "wyrebox-local-object-store.h"
+#include "wyrebox-mailbox-identity-minter.h"
 #include "wyrebox-schema-metadata-store.h"
 #include "wyrebox-schema-migration.h"
 
@@ -91,7 +95,12 @@ create_unmigrated_catalog_path (void)
 static void
 open_duckdb_fixture (const char *path, TestDuckdbFixture *fixture)
 {
-    g_assert_cmpint (duckdb_open (path, &fixture->database), ==, DuckDBSuccess);
+    g_autoptr (GError) error = NULL;
+
+    /* Shared, so the catalog can be read while a service holds it open. */
+    g_assert_true (wyrebox_duckdb_open_shared (path, &fixture->database,
+        &error));
+    g_assert_no_error (error);
     g_assert_cmpint (duckdb_connect (fixture->database, &fixture->connection),
         ==, DuckDBSuccess);
 }
@@ -521,6 +530,116 @@ test_fact_batch_import_service_materializes_configured_wirelog_view (void)
     remove_catalog_path (catalog_path);
 }
 
+static gchar *
+generate_view_guid (gpointer user_data, GError **error)
+{
+    gint *counter = user_data;
+    gint value = g_atomic_int_add (counter, 1) + 1;
+
+    (void)error;
+    return g_strdup_printf ("01890a5d-ac96-7000-8000-%012x", value);
+}
+
+static void
+test_fact_batch_import_service_mints_identity_for_new_view (void)
+{
+    const WyreboxJournalEventType expected[] = {
+        WYREBOX_JOURNAL_EVENT_FACT_INSERTED,
+        WYREBOX_JOURNAL_EVENT_FACT_INSERTED,
+        WYREBOX_JOURNAL_EVENT_DAEMON_AUDIT_RECORDED,
+        WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED,
+        WYREBOX_JOURNAL_EVENT_DERIVED_VIEW_MEMBERSHIP_CHANGED,
+        WYREBOX_JOURNAL_EVENT_DERIVED_VIEW_MEMBERSHIP_CHANGED,
+    };
+    g_autofree char *base =
+        g_dir_make_tmp ("wyrebox-fact-batch-identity-XXXXXX", NULL);
+    g_autofree char *root = g_build_filename (base, "journal", NULL);
+    g_autofree char *object_root = g_build_filename (base, "objects", NULL);
+    g_autofree char *catalog_path = create_catalog_path ();
+    g_autoptr (GError) error = NULL;
+    g_autoptr (WyreboxJournalWriter) writer = NULL;
+    g_autoptr (WyreboxLocalObjectStore) object_store = NULL;
+    g_autoptr (WyreboxDaemonDeliveryMaterialization) materialization = NULL;
+    g_autoptr (WyreboxMailboxIdentityMinter) minter = NULL;
+    g_autoptr (WyreboxDaemonFactMutationService) service = NULL;
+    g_autoptr (WyreboxDaemonMailboxCatalogDuckDB) catalog = NULL;
+    g_auto (WyreboxDaemonFactMutationRequest) first = { 0 };
+    g_auto (WyreboxDaemonFactMutationRequest) second = { 0 };
+    g_auto (WyreboxDaemonFactBatchImportRequest) batch = { 0 };
+    g_auto (WyreboxDaemonRequestIdentity) identity = { 0 };
+    g_auto (WyreboxDaemonResponseFrame) frame = { 0 };
+    g_auto (WyreboxDaemonMailboxSelectRequest) request = { 0 };
+    g_auto (WyreboxDaemonMailboxSelectResult) result = { 0 };
+    const WyreboxDaemonFactMutationRequest *entries[] = { &first, &second };
+    gint guid_counter = 0;
+
+    g_assert_nonnull (base);
+    seed_materialization_catalog (catalog_path, "account-2");
+    g_assert_true (wyrebox_daemon_fact_mutation_request_init (&first,
+        WYREBOX_DAEMON_FACT_MUTATION_INSERT,
+        "project_keyword", "account-2",
+        (const char *[]) { "mail-2", "view-projects", NULL }, &error));
+    g_assert_no_error (error);
+    g_assert_true (wyrebox_daemon_fact_mutation_request_init (&second,
+        WYREBOX_DAEMON_FACT_MUTATION_INSERT,
+        "project_keyword", "account-2",
+        (const char *[]) { "mail-1", "view-projects", NULL }, &error));
+    g_assert_no_error (error);
+    init_batch (&batch, entries, G_N_ELEMENTS (entries));
+    g_assert_true (wyrebox_daemon_request_identity_init (&identity,
+        "request-1",
+        "trusted-tool", "account-2", "fact-importer", "correlation-1",
+        &error));
+    g_assert_no_error (error);
+
+    writer = wyrebox_journal_writer_new (root, &error);
+    g_assert_no_error (error);
+    object_store = wyrebox_local_object_store_new (object_root, &error);
+    g_assert_no_error (error);
+    materialization = wyrebox_daemon_delivery_materialization_new (
+        catalog_path, root, writer, object_store, &error);
+    g_assert_no_error (error);
+    minter = wyrebox_mailbox_identity_minter_new (root, writer,
+            generate_view_guid, &guid_counter, NULL, &error);
+    g_assert_no_error (error);
+    service = wyrebox_daemon_fact_mutation_service_new (writer);
+    wyrebox_daemon_fact_mutation_service_set_view_identity (service,
+        materialization, wyrebox_daemon_mailbox_identity_mint_derived_view,
+        g_object_ref (minter), g_object_unref);
+    g_assert_true
+        (wyrebox_daemon_fact_mutation_service_configure_wirelog_derived_view
+            (service, root, catalog_path, &error));
+    g_assert_no_error (error);
+
+    g_assert_true (wyrebox_daemon_fact_mutation_service_handle_batch_identity
+            (service, &identity, &batch, &frame, &error));
+    g_assert_no_error (error);
+    g_assert_cmpint (frame.kind, ==, WYREBOX_DAEMON_RESPONSE_FRAME_SUCCESS);
+    assert_journal_events_after_audit (root, expected, G_N_ELEMENTS (expected));
+    g_assert_cmpint (guid_counter, ==, 1);
+
+    /* SELECT works without seeding an identity. */
+    catalog = wyrebox_daemon_mailbox_catalog_duckdb_new (catalog_path, &error);
+    g_assert_no_error (error);
+    g_assert_true (wyrebox_daemon_mailbox_select_request_init (&request,
+        "account-2", NULL, "Projects", &error));
+    g_assert_no_error (error);
+    g_assert_true (wyrebox_daemon_mailbox_catalog_duckdb_select (NULL, &request,
+        &result, catalog, &error));
+    g_assert_no_error (error);
+    g_assert_cmpstr (result.mailbox_guid, ==,
+        "01890a5d-ac96-7000-8000-000000000001");
+    g_assert_cmpuint (result.message_count, ==, 2);
+
+    g_clear_pointer (&catalog, wyrebox_daemon_mailbox_catalog_duckdb_free);
+    g_clear_object (&service);
+    g_clear_object (&minter);
+    wyrebox_daemon_delivery_materialization_stop (materialization);
+    g_clear_object (&materialization);
+    remove_tree (base);
+    remove_catalog_path (catalog_path);
+}
+
 static void
 test_fact_batch_import_service_keeps_success_when_materialization_fails (void)
 {
@@ -773,6 +892,9 @@ main (int argc, char **argv)
     g_test_add_func ("/daemon-api/fact-batch-import-service/"
         "materializes-configured-wirelog-view",
         test_fact_batch_import_service_materializes_configured_wirelog_view);
+    g_test_add_func ("/daemon-api/fact-batch-import-service/"
+        "mints-identity-for-new-view",
+        test_fact_batch_import_service_mints_identity_for_new_view);
     g_test_add_func ("/daemon-api/fact-batch-import-service/"
         "keeps-success-when-materialization-fails",
         test_fact_batch_import_service_keeps_success_when_materialization_fails);
