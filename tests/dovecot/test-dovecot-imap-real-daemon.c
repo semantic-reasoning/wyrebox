@@ -3,6 +3,7 @@
 #include "wyrebox-mailbox-guid-text.h"
 #include "wyrebox-schema-metadata-store.h"
 #include "wyrebox-test-daemon.h"
+#include "wyrebox-test-guid-relay.h"
 
 #include <gio/gio.h>
 #include <glib.h>
@@ -1898,6 +1899,113 @@ test_guid_stable_across_sessions_restart_and_replay (
     assert_x_guids (config_path, inbox, projects);
 }
 
+/*
+ * Runs a scripted session through a relay that rewrites every SELECT and
+ * STATUS response GUID to @mailbox_guid.
+ */
+static void
+run_imap_with_daemon_guid (ImapRealDaemonFixture *fixture,
+    const char *mailbox_guid, const char *commands, ImapSession *session)
+{
+    g_autofree char *relay_path = g_build_filename (fixture->root, "run",
+            "guid-relay.sock", NULL);
+    g_autofree char *config_path = NULL;
+    g_autoptr (WyreboxTestGuidRelay) relay = NULL;
+
+    relay = wyrebox_test_guid_relay_new (relay_path, fixture->socket_path,
+            mailbox_guid);
+    config_path = write_wyrebox_config (fixture, relay_path);
+    run_imap (config_path, commands, session);
+
+    /* A GUID failure must be an IMAP error, never an imap process abort. */
+    g_assert_null (strstr (session->errors, "Panic"));
+    g_assert_null (strstr (session->errors, "assertion failed"));
+    g_assert_nonnull (strstr (session->output, "\r\nz OK"));
+}
+
+/*
+ * A daemon that predates mailbox identities reports an empty GUID. Only
+ * requests for the mailbox GUID fail, temporarily; ordinary IMAP keeps
+ * working. The command list is recorded in core-daemon-api.md.
+ */
+static void
+test_empty_daemon_guid_fails_only_guid_requests (
+    ImapRealDaemonFixture *fixture, gconstpointer user_data)
+{
+    g_autofree char *append = append_script ("i", NULL, appended_message);
+    g_autofree char *commands = NULL;
+    g_auto (ImapSession) session = { 0 };
+
+    (void)user_data;
+
+    commands = g_strconcat ("a LIST \"\" \"*\"\r\n"
+            "b STATUS INBOX (MESSAGES UIDNEXT)\r\n"
+            "c STATUS INBOX (X-GUID)\r\n"
+            "d LIST \"\" \"*\" RETURN (STATUS (MESSAGES X-GUID))\r\n"
+            "e SELECT INBOX\r\n"
+            "f FETCH 1 (FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)])\r\n"
+            "g STORE 1 +FLAGS (\\Flagged)\r\n"
+            "h COPY 1 INBOX\r\n", append,
+            "j SEARCH ALL\r\n"
+            "k STORE 2 +FLAGS (\\Deleted)\r\n"
+            "l EXPUNGE\r\n"
+            "m STATUS INBOX (X-GUID)\r\n"
+            "z LOGOUT\r\n", NULL);
+    run_imap_with_daemon_guid (fixture, "", commands, &session);
+
+    g_assert_nonnull (strstr (session.output, "\r\na OK"));
+    g_assert_nonnull (strstr (session.output, "\r\nb OK"));
+    g_assert_nonnull (strstr (session.output, "\r\nc NO [UNAVAILABLE]"));
+    /* LIST-STATUS lists every mailbox but omits STATUS where X-GUID failed;
+     * the one STATUS line is the reply to b. */
+    g_assert_nonnull (strstr (session.output, "\r\nd OK"));
+    g_assert_cmpuint (count_occurrences (session.output, "\"/\" INBOX\r\n"),
+        ==, 2);
+    g_assert_cmpuint (count_occurrences (session.output, "* STATUS "), ==, 1);
+    g_assert_null (strstr (session.output, "X-GUID "));
+    g_assert_nonnull (strstr (session.output, "\r\ne OK"));
+    g_assert_nonnull (strstr (session.output, "\r\nf OK"));
+    g_assert_nonnull (strstr (session.output, "\r\ng OK"));
+    g_assert_nonnull (strstr (session.output, "\r\nh OK"));
+    g_assert_nonnull (strstr (session.output, "\r\ni OK"));
+    g_assert_nonnull (strstr (session.output, "\r\nj OK"));
+    g_assert_nonnull (strstr (session.output, "\r\nk OK"));
+    g_assert_nonnull (strstr (session.output, "\r\nl OK"));
+    g_assert_nonnull (strstr (session.output, "\r\nm NO [UNAVAILABLE]"));
+}
+
+/* A GUID that is not canonical UUIDv7 text is a temporary server error. */
+static void
+test_invalid_daemon_guid_is_server_error (ImapRealDaemonFixture *fixture,
+    gconstpointer user_data)
+{
+    const char *const invalid[] = {
+        /* Dovecot's own parser would accept each of these. */
+        "01890A5D-AC96-774B-BCCE-B302099A8057",
+        "01890a5dac96774bbcceb302099a8057",
+        "{01890a5d-ac96-774b-bcce-b302099a8057}",
+        /* Version 4 and the nil UUID. */
+        "01890a5d-ac96-474b-bcce-b302099a8057",
+        "00000000-0000-0000-0000-000000000000",
+        "not-a-guid",
+    };
+
+    (void)user_data;
+
+    for (gsize i = 0; i < G_N_ELEMENTS (invalid); i++) {
+        g_auto (ImapSession) session = { 0 };
+
+        run_imap_with_daemon_guid (fixture, invalid[i],
+            "a STATUS INBOX (X-GUID)\r\n"
+            "b SELECT INBOX\r\n"
+            "c STATUS INBOX (MESSAGES X-GUID)\r\nz LOGOUT\r\n", &session);
+        g_assert_nonnull (strstr (session.output, "\r\na NO [SERVERBUG]"));
+        g_assert_nonnull (strstr (session.output, "\r\nb OK"));
+        g_assert_nonnull (strstr (session.output, "\r\nc NO [SERVERBUG]"));
+        g_assert_null (strstr (session.output, "X-GUID "));
+    }
+}
+
 static gboolean
 should_skip (void)
 {
@@ -2049,6 +2157,12 @@ main (int argc, char **argv)
         ImapRealDaemonFixture, NULL, fixture_set_up,
         test_guid_stable_across_sessions_restart_and_replay,
         fixture_tear_down);
+    g_test_add ("/dovecot/imap/empty-daemon-guid-fails-only-guid-requests",
+        ImapRealDaemonFixture, NULL, fixture_set_up,
+        test_empty_daemon_guid_fails_only_guid_requests, fixture_tear_down);
+    g_test_add ("/dovecot/imap/invalid-daemon-guid-is-server-error",
+        ImapRealDaemonFixture, NULL, fixture_set_up,
+        test_invalid_daemon_guid_is_server_error, fixture_tear_down);
 
     return g_test_run ();
 }
