@@ -101,8 +101,7 @@ The required canonical event names are:
 - `MembershipsCopied`
 - `MembershipsMoved`
 - `MembershipsExpunged`
-- `MailboxIdentityAssigned` (specified by ADR 0008; implemented by issue #367
-  follow-ups)
+- `MailboxIdentityAssigned` (`docs/adr/0008-daemon-minted-mailbox-guid.md`)
 
 `FactsExtracted` records the facts `wyreboxd` extracted from one delivered
 message's headers. It carries the account, the message, and the extracted
@@ -125,8 +124,7 @@ mailbox or derived view. It carries the account, the namespace kind
 (`mailbox` or `derived_view`), the `mailbox_id` or `view_id`, and the
 lowercase UUIDv7 `mailbox_guid`; it carries no mailbox name. Replay applies
 the first record for a key and ignores later ones; a GUID already bound to
-another key is corruption. Specified by ADR 0008; implemented by issue #367
-follow-ups.
+another key is corruption.
 
 Additional event names require an update to this contract or a follow-up
 contract before implementation.
@@ -167,7 +165,7 @@ delivery, APPEND, or derived-view membership record relying on a mailbox first
 used after the upgrade; identities adopted at startup follow the earlier records
 of pre-upgrade mailboxes. A failed identity append makes the dependent request a
 temporary failure, and no dependent success is acknowledged before the identity
-record is durable. Specified by ADR 0008; implemented by issue #367 follow-ups.
+record is durable.
 
 ## Replay Behavior
 
@@ -193,7 +191,6 @@ the earliest held record and re-applies later deliveries idempotently
 `MailboxIdentityAssigned` records are applied in journal order before the
 held-account check, so a held account still receives its identities, and
 re-applying them is idempotent (`docs/adr/0008-daemon-minted-mailbox-guid.md`).
-Specified by ADR 0008; implemented by issue #367 follow-ups.
 
 A daemon that meets an event type it does not know stops the safe scan with
 `unknown-event-type` and refuses to start. It must not truncate that record:

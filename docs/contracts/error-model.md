@@ -74,6 +74,9 @@ For Dovecot-visible LIST, SELECT, fetch, search, flag, and keyword operations:
 - A mailbox whose daemon-minted GUID is not yet materialized makes LIST,
   SELECT, and STATUS a temporary failure; a corrupt stored GUID is a permanent
   failure (`docs/adr/0008-daemon-minted-mailbox-guid.md`).
+- In the Dovecot plugin, a mailbox GUID request that receives an empty
+  `mailboxGuid` returns `NO [UNAVAILABLE]`, and one that receives a
+  non-canonical value returns `NO [SERVERBUG]`; both are temporary.
 - No direct state fallback is consulted from API-level failures.
 
 ## Ambiguous Results

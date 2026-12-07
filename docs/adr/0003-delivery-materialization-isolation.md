@@ -221,9 +221,8 @@ promptly.
 Holds are keyed by account identity and reported with journal offset and
 sequence, which already identify a delivery. No new identifier is introduced
 for holds, so no UUIDv7 dependency is added for them. The storage ID above and
-the mailbox GUIDs of `docs/adr/0008-daemon-minted-mailbox-guid.md`, once
-implemented by issue #367 follow-ups, are the only UUIDv7 values that
-`wyreboxd` generates.
+the mailbox GUIDs of `docs/adr/0008-daemon-minted-mailbox-guid.md` are the
+only UUIDv7 values that `wyreboxd` generates.
 
 ## Alternatives Considered
 

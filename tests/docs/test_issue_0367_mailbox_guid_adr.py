@@ -62,6 +62,8 @@ def check_adr() -> None:
     sections = section_map(text)
 
     assert_section_matches(sections, "## Status", r"issue #367")
+    assert_section_matches(sections, "## Status",
+                           r"Accepted and implemented for issue #367")
     assert_section_matches(sections, "## Context",
                            r"mail_generate_guid_128_hash")
     assert_section_matches(sections, "## Context", r"inbox:<account>")
@@ -186,9 +188,8 @@ def check_contracts() -> None:
     assert_matches(adr_0003, r"Amended by issue #367", "ADR 0003")
     assert_matches(adr_0003,
                    r"storage ID above and the mailbox GUIDs of "
-                   r"`docs/adr/0008-daemon-minted-mailbox-guid\.md`, once "
-                   r"implemented by issue #367 follow-ups, are the only UUIDv7 "
-                   r"values", "ADR 0003")
+                   r"`docs/adr/0008-daemon-minted-mailbox-guid\.md` are "
+                   r"the only UUIDv7 values", "ADR 0003")
     assert_matches(adr_0003, r"no UUIDv7 dependency is added", "ADR 0003")
 
     chronoid = read(CONTRACTS / "libchronoid-dependency.md")
@@ -213,8 +214,7 @@ def check_contracts() -> None:
                            r"`mailbox_guid`.*never reused")
     assert_section_matches(schema,
                            "## Restart And Replay Regeneration Expectations",
-                           r"`mailbox_identities` \(once ADR 0008 is "
-                           r"implemented\)")
+                           r"`mailbox_identities`, `message_facts`")
 
     storage = section_map(read(CONTRACTS / "mailbox-storage-model.md"))
     assert_section_matches(storage, "## Ordinary Mailbox Identity",
@@ -247,7 +247,22 @@ def check_contracts() -> None:
                            r"A reader that receives a non-empty value that is "
                            r"not a canonical UUIDv7 also treats it as a "
                            r"temporary failure")
+    assert_section_matches(api, "## Mailbox List Select Operation Contract",
+                           r"never derives a GUID from the mailbox name")
+    assert_section_matches(api, "## Mailbox List Select Operation Contract",
+                           r"empty `mailboxGuid` makes the GUID request fail "
+                           r"with `NO \[UNAVAILABLE\]`, and a non-canonical "
+                           r"one with `NO \[SERVERBUG\]`")
+    assert_section_matches(api, "## Mailbox List Select Operation Contract",
+                           r"completes without STATUS lines for the affected "
+                           r"mailboxes, and LIST, STATUS without `X-GUID`, "
+                           r"SELECT, FETCH, STORE, COPY, APPEND, SEARCH, and "
+                           r"EXPUNGE keep working")
     errors = section_map(read(CONTRACTS / "error-model.md"))
+    assert_section_matches(errors, "## Dovecot Visible Mapping",
+                           r"empty `mailboxGuid` returns "
+                           r"`NO \[UNAVAILABLE\]`.*non-canonical value "
+                           r"returns `NO \[SERVERBUG\]`")
     assert_section_matches(errors, "## Dovecot Visible Mapping",
                            r"GUID is not yet materialized makes LIST, "
                            r"SELECT, and STATUS a temporary failure; a "
@@ -268,34 +283,31 @@ def check_contracts() -> None:
     assert_section_matches(runtime, "## Systemd Operational Model",
                            r"Upgrading to a release with daemon-minted "
                            r"mailbox GUIDs")
+    assert_section_matches(runtime, "## Systemd Operational Model",
+                           r"Mailbox attributes \(IMAP METADATA\).*not "
+                           r"carried over")
 
     backup = section_map(read(CONTRACTS / "backup-restore-workflow.md"))
     assert_section_matches(backup, "## Recovery Decisions",
                            r"`MailboxIdentityAssigned`")
 
 
-MARKER = ("Specified by ADR 0008; implemented by issue #367 follow-ups.",
-          "specified by ADR 0008; implemented by issue #367 follow-ups",
+MARKER = ("Specified by ADR 0008",
+          "specified by ADR 0008",
           "once ADR 0008 is implemented",
-          "once implemented by issue #367 follow-ups")
+          "implemented by issue #367 follow-ups")
 
-MARKED_SECTIONS = [
-    ("mutation-journal.md", "## Canonical Event Names"),
-    ("mutation-journal.md", "## Durability Semantics"),
-    ("mutation-journal.md", "## Replay Behavior"),
-    ("core-schema.md", "## Stable Identity And Reference Model"),
-    ("core-schema.md", "## Required Materialized Schema Objects"),
-    ("core-schema.md", "## Restart And Replay Regeneration Expectations"),
-    ("mailbox-storage-model.md", "## Ordinary Mailbox Identity"),
-    ("mailbox-storage-model.md", "## Virtual Mailbox Identity"),
-    ("core-daemon-api.md", "## Delivery Ingestion Operation Contract"),
-    ("core-daemon-api.md", "## Mailbox List Select Operation Contract"),
-    ("core-daemon-api.md", "## Mailbox Write Operation Contract"),
-    ("libchronoid-dependency.md", "## Purpose"),
-    ("linux-runtime.md", "## Daemon Restart Behavior"),
-    ("linux-runtime.md", "## Delivery Materialization Troubleshooting"),
-    ("linux-runtime.md", "## Systemd Operational Model"),
-    ("backup-restore-workflow.md", "## Recovery Decisions"),
+# Every place that carried a marker while ADR 0008 was being implemented.
+MARKED_DOCUMENTS = [
+    CONTRACTS / "mutation-journal.md",
+    CONTRACTS / "core-schema.md",
+    CONTRACTS / "mailbox-storage-model.md",
+    CONTRACTS / "core-daemon-api.md",
+    CONTRACTS / "libchronoid-dependency.md",
+    CONTRACTS / "linux-runtime.md",
+    CONTRACTS / "backup-restore-workflow.md",
+    ADR_0003_PATH,
+    ADR_PATH,
 ]
 
 
@@ -303,24 +315,20 @@ def normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text)
 
 
-def check_specified_markers() -> None:
-    """ADR 0008 Status promises that unimplemented contract text is marked."""
-    for name, section in MARKED_SECTIONS:
-        sections = section_map(read(CONTRACTS / name))
-        assert section in sections, f"{name} missing section: {section}"
-        body = normalize(sections[section])
-        assert any(marker in body for marker in MARKER), (
-            f"{name} {section} lacks the ADR 0008 specified marker"
-        )
-
-    adr_0003 = normalize(read(ADR_0003_PATH))
-    assert "once implemented by issue #367 follow-ups" in adr_0003
+def check_markers_removed() -> None:
+    """ADR 0008 is implemented, so no text may still be marked unimplemented."""
+    for path in MARKED_DOCUMENTS:
+        body = normalize(read(path))
+        for marker in MARKER:
+            assert marker not in body, (
+                f"{path.name} still carries the ADR 0008 marker: {marker}"
+            )
 
 
 def main() -> None:
     check_adr()
     check_contracts()
-    check_specified_markers()
+    check_markers_removed()
 
 
 if __name__ == "__main__":

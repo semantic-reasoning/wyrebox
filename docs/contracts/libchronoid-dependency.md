@@ -22,8 +22,7 @@ WyreBox uses libchronoid only to generate and parse UUIDv7 values in
   (`docs/adr/0008-daemon-minted-mailbox-guid.md`). The minter receives its UUID
   generator as an injected function, so only `wyreboxd` wires libchronoid into
   it and tests use a deterministic generator. The Dovecot module parses the
-  canonical GUID text without libchronoid. Specified by ADR 0008; implemented by
-  issue #367 follow-ups.
+  canonical GUID text without libchronoid.
 
 ## Acquisition
 

@@ -2,11 +2,10 @@
 
 ## Status
 
-Accepted for issue #367. This ADR is the decision record; stacked follow-up
-PRs implement it in order: journal record, schema and replay, minting and
-adoption for ordinary mailboxes, derived views, daemon API, and the Dovecot
-plugin. Contract text that describes this design is marked as specified by
-this ADR until the plugin PR lands.
+Accepted and implemented for issue #367. Stacked PRs implemented it in
+order: journal record (#408), schema and replay (#409), minting and adoption
+for ordinary mailboxes (#410), derived views (#413), daemon API (#414), and the
+Dovecot plugin. The contracts describe the implemented design.
 
 ## Context
 
