@@ -1,5 +1,6 @@
 #include "wyrebox-daemon-message-append-request.h"
 #include "wyrebox-dovecot-daemon-client.h"
+#include "wyrebox-mailbox-guid-text.h"
 #include "wyrebox-schema-metadata-store.h"
 #include "wyrebox-test-daemon.h"
 
@@ -17,6 +18,7 @@
         "mailbox_list_layout = wyrebox\nmail_path =\n" \
         "mail_attachment_detection_options =\n"
 #define TEST_ACCOUNT "account-1"
+#define OTHER_ACCOUNT "account-2"
 
 typedef struct
 {
@@ -128,7 +130,7 @@ bootstrap_daemon_storage (const char *root, const char *socket_path,
         "participant(message_id, \"alice@example.test\").\n");
     contents = g_strdup_printf ("[daemon]\n" "socket_path=%s\n"
             "journal_root_dir=%s\n" "object_root_dir=%s\n" "catalog_path=%s\n"
-            "\n[peer-account-binding:%u]\n" "accounts=account-1\n"
+            "\n[peer-account-binding:%u]\n" "accounts=account-1,account-2\n"
             "\n[wirelog]\n" "rules_path=%s\n"
             "\n[view:projects]\n" "imap_name=Projects\n" "scope=message\n",
             socket_path, journal_dir, object_dir, catalog_path,
@@ -146,7 +148,8 @@ bootstrap_daemon_storage (const char *root, const char *socket_path,
 }
 
 static void
-deliver_fixture (const char *socket_path, const char *eml_name)
+deliver_fixture_for (const char *socket_path, const char *account_id,
+    const char *delivery_id, const char *eml_name)
 {
     g_autofree char *eml_path = g_build_filename (required_env
                 ("WYREBOX_EML_FIXTURE_DIR"), eml_name, NULL);
@@ -156,8 +159,8 @@ deliver_fixture (const char *socket_path, const char *eml_name)
     g_autoptr (GError) error = NULL;
     const char *argv[] = {
         required_env ("WYREBOX_POSTFIX_PIPE_EXECUTABLE"),
-        "--account-id", TEST_ACCOUNT,
-        "--delivery-id", eml_name,
+        "--account-id", account_id,
+        "--delivery-id", delivery_id,
         "--queue-id", "queue-1",
         "--sender", "sender@example.com",
         "--recipient", "alice@example.com",
@@ -169,6 +172,12 @@ deliver_fixture (const char *socket_path, const char *eml_name)
     g_assert_no_error (error);
     message = g_bytes_new_take (g_steal_pointer (&contents), size);
     run_checked (argv, message);
+}
+
+static void
+deliver_fixture (const char *socket_path, const char *eml_name)
+{
+    deliver_fixture_for (socket_path, TEST_ACCOUNT, eml_name, eml_name);
 }
 
 static void
@@ -377,7 +386,8 @@ write_dovecot_config (ImapRealDaemonFixture *fixture, const char *socket_path,
 }
 
 static void
-run_imap (const char *config_path, const char *commands, ImapSession *session)
+run_imap_as (const char *config_path, const char *user, const char *commands,
+    ImapSession *session)
 {
     g_autoptr (GSubprocessLauncher) launcher = NULL;
     g_autoptr (GSubprocess) subprocess = NULL;
@@ -389,7 +399,7 @@ run_imap (const char *config_path, const char *commands, ImapSession *session)
     imap_session_clear (session);
     launcher = g_subprocess_launcher_new (G_SUBPROCESS_FLAGS_STDIN_PIPE |
             G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE);
-    g_subprocess_launcher_setenv (launcher, "USER", TEST_ACCOUNT, TRUE);
+    g_subprocess_launcher_setenv (launcher, "USER", user, TRUE);
     subprocess = g_subprocess_launcher_spawnv (launcher, argv, &error);
     g_assert_no_error (error);
     g_assert_true (g_subprocess_communicate_utf8 (subprocess, commands, NULL,
@@ -397,6 +407,12 @@ run_imap (const char *config_path, const char *commands, ImapSession *session)
     g_assert_no_error (error);
     g_test_message ("imap stdout:\n%s", session->output);
     g_test_message ("imap stderr:\n%s", session->errors);
+}
+
+static void
+run_imap (const char *config_path, const char *commands, ImapSession *session)
+{
+    run_imap_as (config_path, TEST_ACCOUNT, commands, session);
 }
 
 static guint
@@ -1691,6 +1707,197 @@ test_select_reports_unavailable_daemon (ImapRealDaemonFixture *fixture,
     g_assert_nonnull (strstr (session.output, "\r\nz OK"));
 }
 
+/*
+ * Returns the mailbox GUID wyreboxd reports for @mailbox, in the 32 lowercase
+ * hex digits Dovecot prints for X-GUID.
+ */
+static char *
+daemon_guid_hex (ImapRealDaemonFixture *fixture, const char *account_id,
+    const char *mailbox)
+{
+    g_auto (WyreboxDaemonMailboxSelectResult) status = { 0 };
+    g_autoptr (GError) error = NULL;
+    g_auto (GStrv) parts = NULL;
+
+    g_assert_true (wyrebox_dovecot_daemon_client_get_mailbox_status
+            (fixture->socket_path, account_id, mailbox, &status, &error));
+    g_assert_no_error (error);
+    g_assert_true (wyrebox_mailbox_guid_text_is_valid (status.mailbox_guid));
+    parts = g_strsplit (status.mailbox_guid, "-", -1);
+    return g_strjoinv (NULL, parts);
+}
+
+/* Returns the X-GUID of the first "* STATUS @mailbox (...)" response. */
+static char *
+imap_x_guid (const char *output, const char *mailbox)
+{
+    g_autofree char *prefix = g_strdup_printf ("* STATUS %s (", mailbox);
+    const char *line = strstr (output, prefix);
+    const char *end;
+    const char *guid;
+
+    g_assert_nonnull (line);
+    end = strstr (line, "\r\n");
+    g_assert_nonnull (end);
+    guid = g_strstr_len (line, end - line, "X-GUID ");
+    g_assert_nonnull (guid);
+    guid += strlen ("X-GUID ");
+    g_assert_cmpint (end - guid, >=, 32);
+    for (guint i = 0; i < 32; i++)
+        g_assert_true (g_ascii_isxdigit (guid[i]));
+    return g_strndup (guid, 32);
+}
+
+static void
+test_status_x_guid_is_daemon_guid (ImapRealDaemonFixture *fixture,
+    gconstpointer user_data)
+{
+    g_autofree char *config_path = NULL;
+    g_autofree char *inbox_guid = NULL;
+    g_autofree char *projects_guid = NULL;
+    g_autofree char *unopened = NULL;
+    g_autofree char *opened = NULL;
+    g_autofree char *listed = NULL;
+    g_autofree char *listed_projects = NULL;
+    g_autofree char *view_status = NULL;
+    g_auto (ImapSession) status = { 0 };
+    g_auto (ImapSession) selected = { 0 };
+    g_auto (ImapSession) list = { 0 };
+    g_auto (ImapSession) missing = { 0 };
+
+    (void)user_data;
+
+    inbox_guid = daemon_guid_hex (fixture, TEST_ACCOUNT, "INBOX");
+    projects_guid = daemon_guid_hex (fixture, TEST_ACCOUNT, "Projects");
+    g_assert_cmpstr (inbox_guid, !=, projects_guid);
+    config_path = write_wyrebox_config (fixture, fixture->socket_path);
+
+    /* STATUS with only X-GUID asks for the GUID without opening. */
+    run_imap (config_path, "a STATUS INBOX (X-GUID)\r\n"
+        "b STATUS Projects (X-GUID)\r\nz LOGOUT\r\n", &status);
+    g_assert_nonnull (strstr (status.output, "\r\na OK"));
+    g_assert_nonnull (strstr (status.output, "\r\nb OK"));
+    unopened = imap_x_guid (status.output, "INBOX");
+    g_assert_cmpstr (unopened, ==, inbox_guid);
+    view_status = imap_x_guid (status.output, "Projects");
+    g_assert_cmpstr (view_status, ==, projects_guid);
+
+    /* STATUS of the selected mailbox uses the open mailbox. */
+    run_imap (config_path, "a SELECT INBOX\r\n"
+        "b STATUS INBOX (MESSAGES X-GUID)\r\nz LOGOUT\r\n", &selected);
+    g_assert_nonnull (strstr (selected.output, "\r\nb OK"));
+    opened = imap_x_guid (selected.output, "INBOX");
+    g_assert_cmpstr (opened, ==, inbox_guid);
+
+    run_imap (config_path, "a LIST \"\" \"*\" RETURN (STATUS (X-GUID))\r\n"
+        "z LOGOUT\r\n", &list);
+    g_assert_nonnull (strstr (list.output, "\r\na OK"));
+    listed = imap_x_guid (list.output, "INBOX");
+    g_assert_cmpstr (listed, ==, inbox_guid);
+    listed_projects = imap_x_guid (list.output, "Projects");
+    g_assert_cmpstr (listed_projects, ==, projects_guid);
+
+    /* A name the daemon does not know gets no GUID. */
+    run_imap (config_path, "a STATUS Missing (X-GUID)\r\nz LOGOUT\r\n",
+        &missing);
+    g_assert_nonnull (strstr (missing.output, "\r\na NO [NONEXISTENT]"));
+    g_assert_null (strstr (missing.output, "* STATUS Missing"));
+}
+
+static void
+test_two_accounts_inbox_guids_differ (ImapRealDaemonFixture *fixture,
+    gconstpointer user_data)
+{
+    g_autofree char *config_path = NULL;
+    g_autofree char *first = NULL;
+    g_autofree char *second = NULL;
+    g_autofree char *first_daemon = NULL;
+    g_autofree char *second_daemon = NULL;
+    g_auto (ImapSession) first_session = { 0 };
+    g_auto (ImapSession) second_session = { 0 };
+
+    (void)user_data;
+
+    deliver_fixture_for (fixture->socket_path, OTHER_ACCOUNT,
+        "account-2-simple-crlf.eml", "simple-crlf.eml");
+    config_path = write_wyrebox_config (fixture, fixture->socket_path);
+    run_imap_as (config_path, TEST_ACCOUNT,
+        "a STATUS INBOX (X-GUID)\r\nz LOGOUT\r\n", &first_session);
+    run_imap_as (config_path, OTHER_ACCOUNT,
+        "a STATUS INBOX (X-GUID)\r\nz LOGOUT\r\n", &second_session);
+
+    first = imap_x_guid (first_session.output, "INBOX");
+    second = imap_x_guid (second_session.output, "INBOX");
+    first_daemon = daemon_guid_hex (fixture, TEST_ACCOUNT, "INBOX");
+    second_daemon = daemon_guid_hex (fixture, OTHER_ACCOUNT, "INBOX");
+    g_assert_cmpstr (first, ==, first_daemon);
+    g_assert_cmpstr (second, ==, second_daemon);
+    g_assert_cmpstr (first, !=, second);
+}
+
+/* Reads the X-GUIDs of INBOX and Projects in one new imap session. */
+static void
+read_x_guids (const char *config_path, char **inbox_r, char **projects_r)
+{
+    g_auto (ImapSession) session = { 0 };
+
+    run_imap (config_path, "a STATUS INBOX (X-GUID)\r\n"
+        "b STATUS Projects (X-GUID)\r\nz LOGOUT\r\n", &session);
+    g_assert_nonnull (strstr (session.output, "\r\na OK"));
+    g_assert_nonnull (strstr (session.output, "\r\nb OK"));
+    *inbox_r = imap_x_guid (session.output, "INBOX");
+    *projects_r = imap_x_guid (session.output, "Projects");
+}
+
+static void
+assert_x_guids (const char *config_path, const char *inbox,
+    const char *projects)
+{
+    g_autofree char *inbox_now = NULL;
+    g_autofree char *projects_now = NULL;
+
+    read_x_guids (config_path, &inbox_now, &projects_now);
+    g_assert_cmpstr (inbox_now, ==, inbox);
+    g_assert_cmpstr (projects_now, ==, projects);
+}
+
+static void
+test_guid_stable_across_sessions_restart_and_replay (
+    ImapRealDaemonFixture *fixture, gconstpointer user_data)
+{
+    g_autofree char *config_path = NULL;
+    g_autofree char *inbox = NULL;
+    g_autofree char *projects = NULL;
+    g_autofree char *inbox_daemon = NULL;
+    g_autofree char *catalog_path = g_build_filename (fixture->root,
+            "catalog.duckdb", NULL);
+    g_autofree char *catalog_wal_path = g_build_filename (fixture->root,
+            "catalog.duckdb.wal", NULL);
+
+    (void)user_data;
+
+    config_path = write_wyrebox_config (fixture, fixture->socket_path);
+    read_x_guids (config_path, &inbox, &projects);
+    inbox_daemon = daemon_guid_hex (fixture, TEST_ACCOUNT, "INBOX");
+    g_assert_cmpstr (inbox, ==, inbox_daemon);
+    g_assert_cmpstr (inbox, !=, projects);
+
+    /* A second session. */
+    assert_x_guids (config_path, inbox, projects);
+
+    /* A daemon restart on the same catalog. */
+    restart_daemon (fixture);
+    assert_x_guids (config_path, inbox, projects);
+
+    /* A catalog rebuilt from the journal. */
+    stop_daemon (fixture);
+    g_assert_false (g_test_failed ());
+    g_assert_cmpint (g_remove (catalog_path), ==, 0);
+    (void)g_remove (catalog_wal_path);
+    restart_daemon (fixture);
+    assert_x_guids (config_path, inbox, projects);
+}
+
 static gboolean
 should_skip (void)
 {
@@ -1832,6 +2039,16 @@ main (int argc, char **argv)
     g_test_add ("/dovecot/imap/select-reports-unavailable-daemon",
         ImapRealDaemonFixture, NULL, fixture_set_up,
         test_select_reports_unavailable_daemon, fixture_tear_down);
+    g_test_add ("/dovecot/imap/status-x-guid-is-daemon-guid",
+        ImapRealDaemonFixture, NULL, fixture_set_up,
+        test_status_x_guid_is_daemon_guid, fixture_tear_down);
+    g_test_add ("/dovecot/imap/two-accounts-inbox-guids-differ",
+        ImapRealDaemonFixture, NULL, fixture_set_up,
+        test_two_accounts_inbox_guids_differ, fixture_tear_down);
+    g_test_add ("/dovecot/imap/guid-stable-across-sessions-restart-and-replay",
+        ImapRealDaemonFixture, NULL, fixture_set_up,
+        test_guid_stable_across_sessions_restart_and_replay,
+        fixture_tear_down);
 
     return g_test_run ();
 }

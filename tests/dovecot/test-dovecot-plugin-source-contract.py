@@ -27,6 +27,7 @@ def check_state_boundary(text: str) -> None:
             "wyrebox-daemon-mailbox-select-result.h",
             "wyrebox-daemon-message-append-request.h",
             "wyrebox-dovecot-daemon-client.h",
+            "wyrebox-mailbox-guid-text.h",
         }:
             raise AssertionError(
                 "plugin source contract failed: WyreBox state must be reached "
@@ -215,6 +216,19 @@ def check_socket(text: str) -> None:
            "test-only weak symbol seam")
 
 
+def check_mailbox_guid(text: str) -> None:
+    """ADR 0008: the GUID comes from wyreboxd, never from the mailbox name."""
+    forbid(r"mail_generate_guid_128_hash", text, "name-hash mailbox GUID")
+    require(r"wyrebox_mailbox_guid_text_is_valid\s*\(", text,
+            "canonical GUID text check before Dovecot's lenient parser")
+    require(r"guid_128_from_uuid_string\s*\(", text,
+            "daemon UUID text converted to a Dovecot GUID")
+    require(r"select_result\.mailbox_guid", text,
+            "open mailbox GUID from the SELECT result")
+    require(r"status\.mailbox_guid", text,
+            "unopened mailbox GUID from a STATUS call")
+
+
 def main() -> None:
     if not PLUGIN_SOURCE.is_file():
         raise SystemExit(f"plugin source not found: {PLUGIN_SOURCE}")
@@ -226,6 +240,7 @@ def main() -> None:
     check_index_mailbox(text)
     check_list_driver(text)
     check_socket(text)
+    check_mailbox_guid(text)
     print(f"Dovecot plugin source contract passed: {PLUGIN_SOURCE}")
 
 
