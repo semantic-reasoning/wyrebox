@@ -305,6 +305,88 @@ test_rebuild_fails_on_undecodable_record (Fixture *fixture,
     g_assert_nonnull (strstr (error->message, "sequence 1"));
 }
 
+static void
+record_observed (const WyreboxJournalRecord *record, gpointer user_data)
+{
+    GPtrArray *observed = user_data;
+
+    g_ptr_array_add (observed, g_strdup_printf ("%" G_GUINT64_FORMAT ":%u",
+        record->sequence, (guint)record->event_type));
+}
+
+static void
+test_rebuild_reports_records_to_observer (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (WyreboxMailboxIdentityMinter) minter = NULL;
+    g_autoptr (GPtrArray) observed = g_ptr_array_new_with_free_func (g_free);
+    g_autoptr (GBytes) opaque = g_bytes_new_static ("opaque", 6);
+    g_autoptr (GError) error = NULL;
+    g_autofree gchar *expected_1 = NULL;
+    g_autofree gchar *expected_2 = NULL;
+    g_autofree gchar *expected_3 = NULL;
+    Generator generator = { 0 };
+    guint64 offset = 0;
+    guint64 sequence = 0;
+    guint64 durable_end = 0;
+    gboolean appended = FALSE;
+
+    append_identity (fixture, "account-1", "inbox:account-1", GUID_A);
+    /* The rebuild must report records it does not decode, too. */
+    g_assert_true (wyrebox_journal_writer_append (fixture->writer,
+        WYREBOX_JOURNAL_EVENT_MESSAGE_APPENDED, opaque, &offset, &sequence,
+        &error));
+    g_assert_no_error (error);
+    append_identity (fixture, "account-2", "inbox:account-2", GUID_B);
+    durable_end = wyrebox_journal_writer_get_durable_end (fixture->writer);
+
+    minter = wyrebox_mailbox_identity_minter_new_with_observer (fixture->root,
+            fixture->writer, generate_guid, &generator, mark_destroyed,
+            record_observed, observed, &error);
+    g_assert_no_error (error);
+
+    expected_1 = g_strdup_printf ("1:%u",
+            (guint)WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED);
+    expected_2 = g_strdup_printf ("2:%u",
+            (guint)WYREBOX_JOURNAL_EVENT_MESSAGE_APPENDED);
+    expected_3 = g_strdup_printf ("3:%u",
+            (guint)WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED);
+    g_assert_cmpuint (observed->len, ==, 3);
+    g_assert_cmpstr (g_ptr_array_index (observed, 0), ==, expected_1);
+    g_assert_cmpstr (g_ptr_array_index (observed, 1), ==, expected_2);
+    g_assert_cmpstr (g_ptr_array_index (observed, 2), ==, expected_3);
+    g_assert_cmpuint (wyrebox_mailbox_identity_minter_get_rebuild_end (
+            minter), ==, durable_end);
+    assert_lookup (minter, "account-2", "inbox:account-2", GUID_B);
+
+    /* Minting later appends records the observer no longer sees. */
+    g_assert_true (wyrebox_mailbox_identity_minter_ensure (minter,
+        "account-3", WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX,
+        "inbox:account-3", &appended, NULL, &error));
+    g_assert_no_error (error);
+    g_assert_true (appended);
+    g_assert_cmpuint (observed->len, ==, 3);
+    g_assert_cmpuint (wyrebox_mailbox_identity_minter_get_rebuild_end (
+            minter), ==, durable_end);
+    g_assert_cmpuint (wyrebox_journal_writer_get_durable_end (
+            fixture->writer), >, durable_end);
+}
+
+static void
+test_rebuild_end_of_empty_journal (Fixture *fixture, gconstpointer user_data)
+{
+    g_autoptr (WyreboxMailboxIdentityMinter) minter = NULL;
+    g_autoptr (GError) error = NULL;
+    Generator generator = { 0 };
+
+    minter = wyrebox_mailbox_identity_minter_new_with_observer (fixture->root,
+            fixture->writer, generate_guid, &generator, mark_destroyed,
+            NULL, NULL, &error);
+    g_assert_no_error (error);
+    g_assert_cmpuint (wyrebox_mailbox_identity_minter_get_rebuild_end (
+            minter), ==, 0);
+}
+
 typedef struct
 {
     WyreboxMailboxIdentityMinter *minter;
@@ -753,6 +835,10 @@ main (int argc, char **argv)
         test_rebuild_fails_on_guid_clash);
     ADD_MINTER_TEST ("rebuild-fails-on-undecodable-record",
         test_rebuild_fails_on_undecodable_record);
+    ADD_MINTER_TEST ("rebuild-reports-records-to-observer",
+        test_rebuild_reports_records_to_observer);
+    ADD_MINTER_TEST ("rebuild-end-of-empty-journal",
+        test_rebuild_end_of_empty_journal);
     ADD_MINTER_TEST ("concurrent-ensure-appends-one-record",
         test_concurrent_ensure_appends_one_record);
     ADD_MINTER_TEST ("two-accounts-get-distinct-guids",
