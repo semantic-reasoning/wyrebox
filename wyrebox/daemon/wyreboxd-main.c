@@ -378,6 +378,7 @@ run_daemon (int argc, char **argv)
     g_autoptr (WyreboxJournalWriter) journal_writer = NULL;
     g_autoptr (WyreboxDaemonDeliveryMaterialization) materialization = NULL;
     g_autoptr (WyreboxMailboxIdentityMinter) identity_minter = NULL;
+    g_autoptr (WyreboxDaemonMailboxIdentityAdoptionScan) adoption_scan = NULL;
     guint adopted_identities = 0;
     g_autoptr (WyreboxEmlIngestor) ingestor = NULL;
     g_autoptr (WyreboxDaemonDeliveryIngestionService) delivery_service = NULL;
@@ -536,10 +537,14 @@ run_daemon (int argc, char **argv)
 
     /*
      * Rebuilt from the journal before anything can append, so it sees every
-     * durable identity (ADR 0008).
+     * durable identity (ADR 0008). The same read collects the keys startup
+     * adoption needs, so adoption reads only what was appended after it.
      */
-    identity_minter = wyrebox_mailbox_identity_minter_new (journal_root_dir,
-            journal_writer, generate_mailbox_guid, NULL, NULL, &error);
+    adoption_scan = wyrebox_daemon_mailbox_identity_adoption_scan_new ();
+    identity_minter = wyrebox_mailbox_identity_minter_new_with_observer (
+        journal_root_dir, journal_writer, generate_mailbox_guid, NULL, NULL,
+        wyrebox_daemon_mailbox_identity_adoption_scan_observe, adoption_scan,
+        &error);
     if (identity_minter == NULL) {
         g_printerr ("wyreboxd: mailbox identity registry: %s\n",
             error->message);
@@ -564,13 +569,15 @@ run_daemon (int argc, char **argv)
      * Mailboxes created before identities existed get one, and the second
      * pass materializes it before any client can see the mailbox (ADR 0008).
      */
-    if (!wyrebox_daemon_mailbox_identity_adopt (identity_minter,
-        materialization, journal_writer, journal_root_dir, &adopted_identities,
-        &error)) {
+    if (!wyrebox_daemon_mailbox_identity_adopt_scanned (identity_minter,
+        materialization, journal_writer, journal_root_dir, adoption_scan,
+        &adopted_identities, &error)) {
         g_printerr ("wyreboxd: mailbox identity adoption: %s\n",
             error->message);
         return wyrebox_daemon_exit_code_for_startup_error (error);
     }
+    g_clear_pointer (&adoption_scan,
+        wyrebox_daemon_mailbox_identity_adoption_scan_free);
     if (adopted_identities > 0)
         g_message ("adopted %u mailbox identities", adopted_identities);
     if (!wyrebox_daemon_delivery_materialization_catch_up (materialization,
