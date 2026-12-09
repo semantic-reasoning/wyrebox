@@ -98,8 +98,10 @@ gboolean wyrebox_daemon_mailbox_identity_mint_derived_view (
  *
  * @out_adopted: (out) (optional): the number of identities appended.
  *
- * The journal is read once more after the minter's own rebuild; each
- * account's INBOX is resolved at most once.
+ * This reads the whole journal once more after the minter's own rebuild;
+ * startup should use wyrebox_daemon_mailbox_identity_adopt_scanned()
+ * instead.
+ * Each account's INBOX is resolved at most once.
  *
  * Fails with G_IO_ERROR_INVALID_DATA for a key that can never have an
  * identity (an empty or non-UTF-8 account, mailbox or view id) and for an
@@ -113,6 +115,66 @@ gboolean wyrebox_daemon_mailbox_identity_adopt (
     WyreboxDaemonDeliveryMaterialization *materialization,
     WyreboxJournalWriter *writer,
     const gchar *journal_root_dir,
+    guint *out_adopted,
+    GError **error);
+
+/*
+ * The journal keys of startup adoption, collected while the minter's
+ * registry rebuild reads the journal, so adoption need not read it again
+ * (ADR 0008 item 10). Startup only; not thread-safe.
+ */
+typedef struct _WyreboxDaemonMailboxIdentityAdoptionScan
+    WyreboxDaemonMailboxIdentityAdoptionScan;
+
+WyreboxDaemonMailboxIdentityAdoptionScan *
+wyrebox_daemon_mailbox_identity_adoption_scan_new (void);
+
+void wyrebox_daemon_mailbox_identity_adoption_scan_free (
+    WyreboxDaemonMailboxIdentityAdoptionScan *scan);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC (WyreboxDaemonMailboxIdentityAdoptionScan,
+    wyrebox_daemon_mailbox_identity_adoption_scan_free)
+
+/*
+ * A #WyreboxMailboxIdentityRecordObserverFunc that collects adoption keys:
+ * pass it with the scan as observer data to
+ * wyrebox_mailbox_identity_minter_new_with_observer(). It records the
+ * account INBOX of each MessageDelivered record with an account and the
+ * mailbox of each MessageAppended record, each key once, in journal order,
+ * and where the last record it saw is. A payload that does not decode is
+ * kept as the scan's error and ends the collection; adoption reports it.
+ *
+ * @user_data: (transfer none): the #WyreboxDaemonMailboxIdentityAdoptionScan.
+ */
+void wyrebox_daemon_mailbox_identity_adoption_scan_observe (
+    const WyreboxJournalRecord *record,
+    gpointer user_data);
+
+/*
+ * Like wyrebox_daemon_mailbox_identity_adopt(), with the same keys, order
+ * and result, but takes the journal keys up to the minter's rebuild end
+ * (wyrebox_mailbox_identity_minter_get_rebuild_end()) from @scan instead of
+ * reading the journal. It then re-validates the last record the rebuild
+ * read and reads only the records appended after it, such as identities a
+ * catch-up's refresh minted; when nothing was appended it opens no reader.
+ * The scan's decode error fails adoption after the keys collected before it
+ * are adopted, as a whole-journal read would. @scan is not consumed.
+ *
+ * @scan: (transfer none): the scan that observed @minter's rebuild.
+ *
+ * Fails with the errors of wyrebox_daemon_mailbox_identity_adopt(), and
+ * also with G_IO_ERROR_INVALID_ARGUMENT when @scan cannot have observed
+ * @minter's rebuild: it saw no record although the rebuild read some, or
+ * its last record lies at or past the rebuild end. When the last record the
+ * rebuild read no longer validates, it fails with the journal reader's
+ * checkpoint error.
+ */
+gboolean wyrebox_daemon_mailbox_identity_adopt_scanned (
+    WyreboxMailboxIdentityMinter *minter,
+    WyreboxDaemonDeliveryMaterialization *materialization,
+    WyreboxJournalWriter *writer,
+    const gchar *journal_root_dir,
+    WyreboxDaemonMailboxIdentityAdoptionScan *scan,
     guint *out_adopted,
     GError **error);
 
