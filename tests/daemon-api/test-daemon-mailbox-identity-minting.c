@@ -15,6 +15,7 @@
 #include "wyrebox-postfix-pipe-outcome.h"
 
 #include <duckdb.h>
+#include <fcntl.h>
 #include <gio/gio.h>
 #include <glib.h>
 #include <glib/gstdio.h>
@@ -35,6 +36,10 @@ typedef struct
     WyreboxJournalWriter *writer;
     WyreboxDaemonDeliveryMaterialization *materialization;
     WyreboxMailboxIdentityMinter *minter;
+    /* Journal keys the minter's rebuild reported, for adopt(). */
+    WyreboxDaemonMailboxIdentityAdoptionScan *scan;
+    /* adopt() reads the whole journal instead of using @scan. */
+    gboolean whole_journal;
     WyreboxEmlIngestor *ingestor;
     GBytes *message;
 } Fixture;
@@ -82,9 +87,12 @@ fixture_open (Fixture *fixture)
         fixture->catalog_path, fixture->journal_root, fixture->writer,
         fixture->object_store, &error);
     g_assert_no_error (error);
-    fixture->minter = wyrebox_mailbox_identity_minter_new (
+    fixture->scan = wyrebox_daemon_mailbox_identity_adoption_scan_new ();
+    fixture->minter = wyrebox_mailbox_identity_minter_new_with_observer (
         fixture->journal_root, fixture->writer, generate_guid,
-        &fixture->guid_counter, NULL, &error);
+        &fixture->guid_counter, NULL,
+        wyrebox_daemon_mailbox_identity_adoption_scan_observe, fixture->scan,
+        &error);
     g_assert_no_error (error);
     fixture->ingestor = wyrebox_eml_ingestor_new_with_journal (
         fixture->object_store, fixture->writer);
@@ -98,6 +106,8 @@ fixture_close (Fixture *fixture)
 {
     g_clear_object (&fixture->ingestor);
     g_clear_object (&fixture->minter);
+    g_clear_pointer (&fixture->scan,
+        wyrebox_daemon_mailbox_identity_adoption_scan_free);
     if (fixture->materialization != NULL)
         wyrebox_daemon_delivery_materialization_stop (
             fixture->materialization);
@@ -570,9 +580,15 @@ adopt (Fixture *fixture)
     g_autoptr (GError) error = NULL;
     guint adopted = G_MAXUINT;
 
-    g_assert_true (wyrebox_daemon_mailbox_identity_adopt (fixture->minter,
-        fixture->materialization, fixture->writer, fixture->journal_root,
-        &adopted, &error));
+    if (fixture->whole_journal) {
+        g_assert_true (wyrebox_daemon_mailbox_identity_adopt (
+                fixture->minter, fixture->materialization, fixture->writer,
+                fixture->journal_root, &adopted, &error));
+    } else {
+        g_assert_true (wyrebox_daemon_mailbox_identity_adopt_scanned (
+                fixture->minter, fixture->materialization, fixture->writer,
+                fixture->journal_root, fixture->scan, &adopted, &error));
+    }
     g_assert_no_error (error);
     return adopted;
 }
@@ -584,6 +600,7 @@ test_adoption_mints_every_unidentified_key (Fixture *fixture,
     g_autofree gchar *summary = NULL;
     g_autofree gchar *again = NULL;
 
+    fixture->whole_journal = GPOINTER_TO_INT (user_data);
     deliver_unminted (fixture, "delivery-1", "account-1");
     deliver_unminted (fixture, "delivery-2", "account-1");
     deliver_unminted (fixture, "delivery-3", "account-2");
@@ -703,6 +720,248 @@ test_adoption_refuses_unusable_account (Fixture *fixture,
     g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
     g_assert_true (g_utf8_validate (error->message, -1, NULL));
     g_assert_nonnull (strstr (error->message, "account-\\377"));
+}
+
+static gchar *
+segment_path (Fixture *fixture)
+{
+    return g_build_filename (fixture->journal_root, JOURNAL_SEGMENT_NAME,
+               NULL);
+}
+
+/*
+ * Moves the journal segment aside and puts a segment of the same size that
+ * holds no record in its place, so any read of the journal fails. The open
+ * writer keeps appending to the moved file.
+ */
+static void
+swap_segment_for_junk (Fixture *fixture)
+{
+    g_autofree gchar *path = segment_path (fixture);
+    g_autofree gchar *saved = g_strconcat (path, ".saved", NULL);
+    g_autofree gchar *junk = NULL;
+    g_autoptr (GError) error = NULL;
+    GStatBuf st;
+
+    g_assert_cmpint (g_stat (path, &st), ==, 0);
+    g_assert_cmpint (st.st_size, >, 0);
+    g_assert_cmpint (g_rename (path, saved), ==, 0);
+    junk = g_malloc (st.st_size);
+    memset (junk, 'x', st.st_size);
+    g_assert_true (g_file_set_contents (path, junk, st.st_size, &error));
+    g_assert_no_error (error);
+}
+
+static void
+restore_segment (Fixture *fixture)
+{
+    g_autofree gchar *path = segment_path (fixture);
+    g_autofree gchar *saved = g_strconcat (path, ".saved", NULL);
+
+    g_assert_cmpint (g_rename (saved, path), ==, 0);
+}
+
+/* Inverts one byte of the journal segment; a second call restores it. */
+static void
+flip_segment_byte (Fixture *fixture, goffset offset)
+{
+    g_autofree gchar *path = segment_path (fixture);
+    guint8 byte = 0;
+    int fd = open (path, O_RDWR | O_CLOEXEC);
+
+    g_assert_cmpint (fd, >=, 0);
+    g_assert_cmpint (pread (fd, &byte, 1, offset), ==, 1);
+    byte ^= 0xff;
+    g_assert_cmpint (pwrite (fd, &byte, 1, offset), ==, 1);
+    g_assert_cmpint (close (fd), ==, 0);
+}
+
+static void
+test_adoption_restart_does_not_read_journal (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autofree gchar *summary = NULL;
+    g_autofree gchar *again = NULL;
+
+    deliver_unminted (fixture, "delivery-1", "account-1");
+    deliver_unminted (fixture, "delivery-2", "account-2");
+    journal_append_unminted (fixture, "account-1", "sent-1");
+    g_assert_cmpuint (adopt (fixture), ==, 3);
+    summary = journal_summary (fixture);
+
+    /* The minter's rebuild read the journal; adoption reads none of it. */
+    fixture_close (fixture);
+    fixture_open (fixture);
+    swap_segment_for_junk (fixture);
+    g_assert_cmpuint (adopt (fixture), ==, 0);
+    restore_segment (fixture);
+
+    again = journal_summary (fixture);
+    g_assert_cmpstr (again, ==, summary);
+}
+
+static void
+test_adoption_mints_scanned_keys_without_rereading (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autofree gchar *summary = NULL;
+
+    deliver_unminted (fixture, "delivery-1", "account-1");
+    journal_append_unminted (fixture, "account-2", "inbox:account-2");
+    journal_append_unminted (fixture, "account-1", "sent-1");
+    deliver_unminted (fixture, "delivery-2", "account-1");
+    fixture_close (fixture);
+    fixture_open (fixture);
+
+    swap_segment_for_junk (fixture);
+    g_assert_cmpuint (adopt (fixture), ==, 3);
+    restore_segment (fixture);
+
+    /* Journal keys keep their journal order. */
+    summary = journal_summary (fixture);
+    g_assert_cmpstr (summary, ==,
+        "D A A D "
+        "I:account-1:inbox:account-1:" GUID (1) " "
+        "I:account-2:inbox:account-2:" GUID (2) " "
+        "I:account-1:sent-1:" GUID (3));
+}
+
+static void
+test_adoption_reads_only_records_after_the_rebuild (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autofree gchar *summary = NULL;
+
+    deliver_unminted (fixture, "delivery-1", "account-1");
+    deliver_unminted (fixture, "delivery-2", "account-2");
+    fixture_close (fixture);
+    fixture_open (fixture);
+    /* Appended after the rebuild, as a first catch-up's refresh would. */
+    journal_append_unminted (fixture, "account-3", "sent-3");
+
+    /*
+     * Corrupts the first record. Adoption re-validates only the last record
+     * the rebuild read, then reads on from there.
+     */
+    flip_segment_byte (fixture, 0);
+    g_assert_cmpuint (adopt (fixture), ==, 3);
+    flip_segment_byte (fixture, 0);
+
+    summary = journal_summary (fixture);
+    g_assert_cmpstr (summary, ==,
+        "D D A "
+        "I:account-1:inbox:account-1:" GUID (1) " "
+        "I:account-2:inbox:account-2:" GUID (2) " "
+        "I:account-3:sent-3:" GUID (3));
+}
+
+static void
+test_adoption_fails_at_scanned_undecodable_record (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_auto (WyreboxMessageAppendedPayload) payload = { 0 };
+    g_autoptr (GBytes) garbage = g_bytes_new_static ("garbage", 7);
+    g_autoptr (GError) expected = NULL;
+    g_autoptr (GError) error = NULL;
+    g_autofree gchar *summary = NULL;
+    guint64 offset = 0;
+    guint64 sequence = 0;
+    guint adopted = G_MAXUINT;
+
+    journal_append_unminted (fixture, "account-1", "sent-1");
+    g_assert_true (wyrebox_journal_writer_append (fixture->writer,
+        WYREBOX_JOURNAL_EVENT_MESSAGE_APPENDED, garbage, &offset, &sequence,
+        &error));
+    g_assert_no_error (error);
+    journal_append_unminted (fixture, "account-2", "sent-2");
+    fixture_close (fixture);
+    fixture_open (fixture);
+
+    /* Keys before the record are adopted, then its decode error fails. */
+    g_assert_false (wyrebox_message_appended_payload_decode (garbage,
+        &payload, &expected));
+    g_assert_false (wyrebox_daemon_mailbox_identity_adopt_scanned (
+            fixture->minter, fixture->materialization, fixture->writer,
+            fixture->journal_root, fixture->scan, &adopted, &error));
+    g_assert_error (error, expected->domain, expected->code);
+    g_assert_cmpstr (error->message, ==, expected->message);
+
+    summary = journal_summary (fixture);
+    g_assert_cmpstr (summary, ==, "A A A I:account-1:sent-1:" GUID (1));
+}
+
+static void
+test_adoption_refuses_scanned_unusable_account (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (GError) error = NULL;
+
+    journal_append_unminted (fixture, "account-\xff", "sent-1");
+    fixture_close (fixture);
+    fixture_open (fixture);
+
+    g_assert_false (wyrebox_daemon_mailbox_identity_adopt_scanned (
+            fixture->minter, fixture->materialization, fixture->writer,
+            fixture->journal_root, fixture->scan, NULL, &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+    g_assert_true (g_utf8_validate (error->message, -1, NULL));
+    g_assert_nonnull (strstr (error->message, "account-\\377"));
+}
+
+static void
+test_adoption_refuses_unattached_scan (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (WyreboxDaemonMailboxIdentityAdoptionScan) unattached = NULL;
+    g_autoptr (GError) error = NULL;
+    g_autofree gchar *summary = NULL;
+
+    deliver_unminted (fixture, "delivery-1", "account-1");
+    fixture_close (fixture);
+    fixture_open (fixture);
+
+    /* A scan that saw no rebuild would skip the journal's keys. */
+    unattached = wyrebox_daemon_mailbox_identity_adoption_scan_new ();
+    g_assert_false (wyrebox_daemon_mailbox_identity_adopt_scanned (
+            fixture->minter, fixture->materialization, fixture->writer,
+            fixture->journal_root, unattached, NULL, &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+
+    summary = journal_summary (fixture);
+    g_assert_cmpstr (summary, ==, "D");
+}
+
+static void
+test_adoption_refuses_scan_of_another_rebuild (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (WyreboxJournalWriter) other_writer = NULL;
+    g_autoptr (WyreboxMailboxIdentityMinter) other_minter = NULL;
+    g_autoptr (GError) error = NULL;
+    g_autofree gchar *other_root = g_build_filename (fixture->root,
+            "other-journal", NULL);
+    g_autofree gchar *summary = NULL;
+    gint other_counter = 0;
+
+    deliver_unminted (fixture, "delivery-1", "account-1");
+    fixture_close (fixture);
+    fixture_open (fixture);
+
+    /* The fixture's scan saw a record past the other minter's empty rebuild. */
+    other_writer = wyrebox_journal_writer_new (other_root, &error);
+    g_assert_no_error (error);
+    other_minter = wyrebox_mailbox_identity_minter_new (other_root,
+            other_writer, generate_guid, &other_counter, NULL, &error);
+    g_assert_no_error (error);
+    g_assert_false (wyrebox_daemon_mailbox_identity_adopt_scanned (
+            other_minter, fixture->materialization, other_writer, other_root,
+            fixture->scan, NULL, &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_assert_cmpuint (wyrebox_journal_writer_get_durable_end (other_writer),
+        ==, 0);
+
+    summary = journal_summary (fixture);
+    g_assert_cmpstr (summary, ==, "D");
 }
 
 /*
@@ -1156,12 +1415,30 @@ main (int argc, char **argv)
         test_torn_identity_after_committed_records_is_recovered);
     ADD_MINTING_TEST ("adoption-mints-every-unidentified-key",
         test_adoption_mints_every_unidentified_key);
+    g_test_add ("/daemon/mailbox-identity-minting/"
+        "adoption-of-whole-journal-mints-every-unidentified-key", Fixture,
+        GINT_TO_POINTER (TRUE), fixture_set_up,
+        test_adoption_mints_every_unidentified_key, fixture_tear_down);
     ADD_MINTING_TEST ("adoption-uses-seeded-inbox-id",
         test_adoption_uses_seeded_inbox_id);
     ADD_MINTING_TEST ("adoption-reaches-held-account",
         test_adoption_reaches_held_account);
     ADD_MINTING_TEST ("adoption-refuses-unusable-account",
         test_adoption_refuses_unusable_account);
+    ADD_MINTING_TEST ("adoption-restart-does-not-read-journal",
+        test_adoption_restart_does_not_read_journal);
+    ADD_MINTING_TEST ("adoption-mints-scanned-keys-without-rereading",
+        test_adoption_mints_scanned_keys_without_rereading);
+    ADD_MINTING_TEST ("adoption-reads-only-records-after-the-rebuild",
+        test_adoption_reads_only_records_after_the_rebuild);
+    ADD_MINTING_TEST ("adoption-fails-at-scanned-undecodable-record",
+        test_adoption_fails_at_scanned_undecodable_record);
+    ADD_MINTING_TEST ("adoption-refuses-scanned-unusable-account",
+        test_adoption_refuses_scanned_unusable_account);
+    ADD_MINTING_TEST ("adoption-refuses-unattached-scan",
+        test_adoption_refuses_unattached_scan);
+    ADD_MINTING_TEST ("adoption-refuses-scan-of-another-rebuild",
+        test_adoption_refuses_scan_of_another_rebuild);
     ADD_MINTING_TEST ("failed-identity-append-is-temporary",
         test_failed_identity_append_is_temporary);
     ADD_MINTING_TEST ("adoption-covers-derived-views",

@@ -6,6 +6,7 @@
 #include "wyrebox-message-delivered-payload.h"
 
 #include <gio/gio.h>
+#include <string.h>
 
 /*
  * A failed INBOX resolution is G_IO_ERROR_BUSY, so a delivery is retried,
@@ -210,11 +211,152 @@ adopt_journal_record (Adoption *adoption, const WyreboxJournalRecord *record,
     return TRUE;
 }
 
-gboolean
-wyrebox_daemon_mailbox_identity_adopt (WyreboxMailboxIdentityMinter *minter,
+struct _WyreboxDaemonMailboxIdentityAdoptionScan
+{
+    /*
+     * WyreboxDeliveryMaterializerMailboxKey, in the order the keys first
+     * appear in the journal.
+     */
+    GPtrArray *keys;
+    /* Length-prefixed "account mailbox" of every key in @keys. */
+    GHashTable *seen;
+    /* The first payload that did not decode; nothing is collected after. */
+    GError *error;
+    gboolean has_last;
+    guint64 last_offset;
+    guint64 last_sequence;
+};
+
+WyreboxDaemonMailboxIdentityAdoptionScan *
+wyrebox_daemon_mailbox_identity_adoption_scan_new (void)
+{
+    WyreboxDaemonMailboxIdentityAdoptionScan *scan =
+        g_new0 (WyreboxDaemonMailboxIdentityAdoptionScan, 1);
+
+    scan->keys = g_ptr_array_new_with_free_func (
+        (GDestroyNotify)wyrebox_delivery_materializer_mailbox_key_free);
+    scan->seen = g_hash_table_new_full (g_str_hash, g_str_equal, g_free,
+            NULL);
+    return scan;
+}
+
+void
+wyrebox_daemon_mailbox_identity_adoption_scan_free (
+    WyreboxDaemonMailboxIdentityAdoptionScan *scan)
+{
+    if (scan == NULL)
+        return;
+
+    g_ptr_array_unref (scan->keys);
+    g_hash_table_unref (scan->seen);
+    g_clear_error (&scan->error);
+    g_free (scan);
+}
+
+static void
+scan_add_key (WyreboxDaemonMailboxIdentityAdoptionScan *scan,
+    const gchar *account_id, const gchar *mailbox_id)
+{
+    WyreboxDeliveryMaterializerMailboxKey *key = NULL;
+    gchar *seen_key = g_strdup_printf ("%" G_GSIZE_FORMAT ":%s%s",
+            strlen (account_id), account_id, mailbox_id);
+
+    if (!g_hash_table_add (scan->seen, seen_key))
+        return;
+
+    key = g_new0 (WyreboxDeliveryMaterializerMailboxKey, 1);
+    key->account_id = g_strdup (account_id);
+    key->mailbox_id = g_strdup (mailbox_id);
+    g_ptr_array_add (scan->keys, key);
+}
+
+void
+wyrebox_daemon_mailbox_identity_adoption_scan_observe (
+    const WyreboxJournalRecord *record, gpointer user_data)
+{
+    WyreboxDaemonMailboxIdentityAdoptionScan *scan = user_data;
+
+    g_return_if_fail (record != NULL);
+    g_return_if_fail (scan != NULL);
+
+    scan->has_last = TRUE;
+    scan->last_offset = record->offset;
+    scan->last_sequence = record->sequence;
+    if (scan->error != NULL)
+        return;
+
+    if (record->event_type == WYREBOX_JOURNAL_EVENT_MESSAGE_DELIVERED) {
+        g_auto (WyreboxMessageDeliveredPayload) payload = { 0 };
+        g_autofree gchar *fallback_id = NULL;
+
+        if (!wyrebox_message_delivered_payload_decode (record->payload,
+            &payload, &scan->error))
+            return;
+        if (payload.account_identity == NULL)
+            return;
+        fallback_id = wyrebox_delivery_materializer_inbox_fallback_id (
+            payload.account_identity);
+        scan_add_key (scan, payload.account_identity, fallback_id);
+    } else if (record->event_type == WYREBOX_JOURNAL_EVENT_MESSAGE_APPENDED) {
+        g_auto (WyreboxMessageAppendedPayload) payload = { 0 };
+
+        if (!wyrebox_message_appended_payload_decode (record->payload,
+            &payload, &scan->error))
+            return;
+        scan_add_key (scan, payload.account_id, payload.mailbox_id);
+    }
+}
+
+/*
+ * Adopts the keys @scan collected in journal order, then fails with the
+ * decode error that ended the collection, if any, as reading the journal
+ * would have.
+ */
+static gboolean
+adopt_scanned_keys (Adoption *adoption,
+    WyreboxDaemonMailboxIdentityAdoptionScan *scan, GError **error)
+{
+    for (guint i = 0; i < scan->keys->len; i++) {
+        const WyreboxDeliveryMaterializerMailboxKey *key =
+            g_ptr_array_index (scan->keys, i);
+
+        if (!adopt_mailbox (adoption, key->account_id, key->mailbox_id,
+            error))
+            return FALSE;
+    }
+
+    if (scan->error != NULL) {
+        g_propagate_error (error, g_error_copy (scan->error));
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static gboolean
+check_scan_matches (WyreboxMailboxIdentityMinter *minter,
+    WyreboxDaemonMailboxIdentityAdoptionScan *scan, GError **error)
+{
+    guint64 rebuild_end =
+        wyrebox_mailbox_identity_minter_get_rebuild_end (minter);
+
+    if (scan->has_last ? scan->last_offset < rebuild_end : rebuild_end == 0)
+        return TRUE;
+
+    g_set_error (error,
+        G_IO_ERROR,
+        G_IO_ERROR_INVALID_ARGUMENT,
+        "mailbox identity adoption scan did not observe the minter's "
+        "registry rebuild up to journal offset %" G_GUINT64_FORMAT,
+        rebuild_end);
+    return FALSE;
+}
+
+static gboolean
+adopt (WyreboxMailboxIdentityMinter *minter,
     WyreboxDaemonDeliveryMaterialization *materialization,
     WyreboxJournalWriter *writer, const gchar *journal_root_dir,
-    guint *out_adopted, GError **error)
+    WyreboxDaemonMailboxIdentityAdoptionScan *scan, guint *out_adopted,
+    GError **error)
 {
     g_autoptr (GHashTable) inbox_accounts =
         g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
@@ -223,13 +365,10 @@ wyrebox_daemon_mailbox_identity_adopt (WyreboxMailboxIdentityMinter *minter,
     g_autoptr (GPtrArray) views = NULL;
     g_autoptr (WyreboxJournalReader) reader = NULL;
     guint64 durable_end = 0;
+    guint64 start = 0;
 
-    g_return_val_if_fail (WYREBOX_IS_MAILBOX_IDENTITY_MINTER (minter), FALSE);
-    g_return_val_if_fail (WYREBOX_IS_DAEMON_DELIVERY_MATERIALIZATION (
-            materialization), FALSE);
-    g_return_val_if_fail (WYREBOX_IS_JOURNAL_WRITER (writer), FALSE);
-    g_return_val_if_fail (journal_root_dir != NULL, FALSE);
-    g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
+    if (scan != NULL && !check_scan_matches (minter, scan, error))
+        return FALSE;
 
     /* Records adoption appends itself carry no keys, so stop before them. */
     durable_end = wyrebox_journal_writer_get_durable_end (writer);
@@ -258,11 +397,27 @@ wyrebox_daemon_mailbox_identity_adopt (WyreboxMailboxIdentityMinter *minter,
             return FALSE;
     }
 
-    reader = wyrebox_journal_reader_new_with_limit (journal_root_dir,
-            durable_end, error);
-    if (reader == NULL)
-        return FALSE;
-    for (;;) {
+    if (scan != NULL) {
+        if (!adopt_scanned_keys (&adoption, scan, error))
+            return FALSE;
+        start = wyrebox_mailbox_identity_minter_get_rebuild_end (minter);
+    }
+
+    /*
+     * With a scan, only records appended after the rebuild are left: after
+     * a restart of an adopted journal there are usually none.
+     */
+    if (durable_end > start) {
+        reader = wyrebox_journal_reader_new_with_limit (journal_root_dir,
+                durable_end, error);
+        if (reader == NULL)
+            return FALSE;
+        if (scan != NULL && scan->has_last &&
+            !wyrebox_journal_reader_seek_after_checkpoint (reader,
+            scan->last_offset, scan->last_sequence, error))
+            return FALSE;
+    }
+    for (; reader != NULL;) {
         g_auto (WyreboxJournalRecord) record = { 0 };
         gboolean eof = FALSE;
 
@@ -278,6 +433,43 @@ wyrebox_daemon_mailbox_identity_adopt (WyreboxMailboxIdentityMinter *minter,
     if (out_adopted != NULL)
         *out_adopted = adoption.adopted;
     return TRUE;
+}
+
+gboolean
+wyrebox_daemon_mailbox_identity_adopt (WyreboxMailboxIdentityMinter *minter,
+    WyreboxDaemonDeliveryMaterialization *materialization,
+    WyreboxJournalWriter *writer, const gchar *journal_root_dir,
+    guint *out_adopted, GError **error)
+{
+    g_return_val_if_fail (WYREBOX_IS_MAILBOX_IDENTITY_MINTER (minter), FALSE);
+    g_return_val_if_fail (WYREBOX_IS_DAEMON_DELIVERY_MATERIALIZATION (
+            materialization), FALSE);
+    g_return_val_if_fail (WYREBOX_IS_JOURNAL_WRITER (writer), FALSE);
+    g_return_val_if_fail (journal_root_dir != NULL, FALSE);
+    g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
+
+    return adopt (minter, materialization, writer, journal_root_dir, NULL,
+               out_adopted, error);
+}
+
+gboolean
+wyrebox_daemon_mailbox_identity_adopt_scanned (
+    WyreboxMailboxIdentityMinter *minter,
+    WyreboxDaemonDeliveryMaterialization *materialization,
+    WyreboxJournalWriter *writer, const gchar *journal_root_dir,
+    WyreboxDaemonMailboxIdentityAdoptionScan *scan, guint *out_adopted,
+    GError **error)
+{
+    g_return_val_if_fail (WYREBOX_IS_MAILBOX_IDENTITY_MINTER (minter), FALSE);
+    g_return_val_if_fail (WYREBOX_IS_DAEMON_DELIVERY_MATERIALIZATION (
+            materialization), FALSE);
+    g_return_val_if_fail (WYREBOX_IS_JOURNAL_WRITER (writer), FALSE);
+    g_return_val_if_fail (journal_root_dir != NULL, FALSE);
+    g_return_val_if_fail (scan != NULL, FALSE);
+    g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
+
+    return adopt (minter, materialization, writer, journal_root_dir, scan,
+               out_adopted, error);
 }
 
 typedef struct
