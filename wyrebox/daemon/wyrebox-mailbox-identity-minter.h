@@ -1,5 +1,6 @@
 #pragma once
 
+#include "wyrebox-journal-reader.h"
 #include "wyrebox-journal-writer.h"
 #include "wyrebox-mailbox-identity-assigned-payload.h"
 
@@ -62,6 +63,46 @@ WyreboxMailboxIdentityMinter *wyrebox_mailbox_identity_minter_new (
     gpointer generator_data,
     GDestroyNotify generator_destroy,
     GError **error);
+
+/*
+ * Called by the registry rebuild for every record it reads, in journal order,
+ * whatever its event type, so a caller can collect what it needs from the
+ * journal without reading it again (ADR 0008 item 10). Called on the
+ * constructing thread with no lock held; it must not call into the minter or
+ * append to the journal. @record is valid only during the call.
+ */
+typedef void (*WyreboxMailboxIdentityRecordObserverFunc) (
+    const WyreboxJournalRecord *record,
+    gpointer user_data);
+
+/*
+ * Like wyrebox_mailbox_identity_minter_new(), and also reports every record
+ * the registry rebuild reads to @observer before the constructor returns.
+ * When the constructor fails, @observer may already have seen part of the
+ * journal.
+ *
+ * @observer: (nullable): called for every record the rebuild reads.
+ * @observer_data: (closure observer) (transfer none): data for @observer; not
+ *   kept after the constructor returns.
+ */
+WyreboxMailboxIdentityMinter *
+wyrebox_mailbox_identity_minter_new_with_observer (
+    const char *journal_root_dir,
+    WyreboxJournalWriter *journal_writer,
+    WyreboxMailboxGuidGeneratorFunc generator,
+    gpointer generator_data,
+    GDestroyNotify generator_destroy,
+    WyreboxMailboxIdentityRecordObserverFunc observer,
+    gpointer observer_data,
+    GError **error);
+
+/*
+ * Returns the journal end offset the constructor's registry rebuild read up
+ * to: every record before it was reported to the observer, and none after
+ * it. It does not change after construction. Safe to call from any thread.
+ */
+guint64 wyrebox_mailbox_identity_minter_get_rebuild_end (
+    WyreboxMailboxIdentityMinter *self);
 
 /*
  * Makes sure the key has an identity. When the registry already holds the key

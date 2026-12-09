@@ -13,6 +13,8 @@ struct _WyreboxMailboxIdentityMinter
     WyreboxMailboxGuidGeneratorFunc generator;
     gpointer generator_data;
     GDestroyNotify generator_destroy;
+    /* Set by the constructor, then read-only. */
+    guint64 rebuild_end;
 
     /*
      * Guards every field below and serializes minting.
@@ -108,12 +110,15 @@ register_locked (WyreboxMailboxIdentityMinter *self, gchar *key,
 
 static gboolean
 rebuild_registry (WyreboxMailboxIdentityMinter *self,
-    const char *journal_root_dir, GError **error)
+    const char *journal_root_dir,
+    WyreboxMailboxIdentityRecordObserverFunc observer, gpointer observer_data,
+    GError **error)
 {
     g_autoptr (WyreboxJournalReader) reader = NULL;
     guint64 durable_end =
         wyrebox_journal_writer_get_durable_end (self->journal_writer);
 
+    self->rebuild_end = durable_end;
     reader = wyrebox_journal_reader_new_with_limit (journal_root_dir,
             durable_end, error);
     if (reader == NULL)
@@ -128,6 +133,8 @@ rebuild_registry (WyreboxMailboxIdentityMinter *self,
 
         if (!wyrebox_journal_reader_read_next (reader, &record, &eof, error))
             return eof;
+        if (observer != NULL)
+            observer (&record, observer_data);
         if (record.event_type !=
             WYREBOX_JOURNAL_EVENT_MAILBOX_IDENTITY_ASSIGNED)
             continue;
@@ -167,6 +174,19 @@ wyrebox_mailbox_identity_minter_new (const char *journal_root_dir,
     WyreboxMailboxGuidGeneratorFunc generator, gpointer generator_data,
     GDestroyNotify generator_destroy, GError **error)
 {
+    return wyrebox_mailbox_identity_minter_new_with_observer (
+        journal_root_dir, journal_writer, generator, generator_data,
+        generator_destroy, NULL, NULL, error);
+}
+
+WyreboxMailboxIdentityMinter *
+wyrebox_mailbox_identity_minter_new_with_observer (
+    const char *journal_root_dir, WyreboxJournalWriter *journal_writer,
+    WyreboxMailboxGuidGeneratorFunc generator, gpointer generator_data,
+    GDestroyNotify generator_destroy,
+    WyreboxMailboxIdentityRecordObserverFunc observer,
+    gpointer observer_data, GError **error)
+{
     g_autoptr (WyreboxMailboxIdentityMinter) self = NULL;
 
     g_return_val_if_fail (journal_root_dir != NULL, NULL);
@@ -180,10 +200,20 @@ wyrebox_mailbox_identity_minter_new (const char *journal_root_dir,
     self->generator_data = generator_data;
     self->generator_destroy = generator_destroy;
 
-    if (!rebuild_registry (self, journal_root_dir, error))
+    if (!rebuild_registry (self, journal_root_dir, observer, observer_data,
+        error))
         return NULL;
 
     return g_steal_pointer (&self);
+}
+
+guint64
+wyrebox_mailbox_identity_minter_get_rebuild_end (
+    WyreboxMailboxIdentityMinter *self)
+{
+    g_return_val_if_fail (WYREBOX_IS_MAILBOX_IDENTITY_MINTER (self), 0);
+
+    return self->rebuild_end;
 }
 
 static gboolean
