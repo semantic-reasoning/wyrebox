@@ -164,12 +164,19 @@ that the storage ID is the only UUIDv7 that `wyreboxd` generates.
     appends an identity for every key without one: existing `mailboxes` and
     `derived_views` rows, INBOXes of accounts named by `MessageDelivered`
     version 3 or later records, and the `mailbox_id` of `MessageAppended`
-    records. The first catch-up's refresh already gives configured views
-    their identities, so adoption covers views it did not refresh: views no
-    longer configured and views of held accounts. Records without an account
-    can only precede the checkpoint, because catch-up already refuses them
-    after it, and their INBOX rows already exist. Adoption is logged and
-    appends nothing on later restarts.
+    records. The journal keys come from the minter's registry rebuild
+    (item 4), which reports every record it reads, so startup reads the
+    journal prefix once for the registry and adoption. When records were
+    appended after the rebuild, such as identities the first catch-up's
+    refresh minted, adoption re-validates the last record the rebuild read
+    and reads only those records; otherwise it reads nothing. The keys are
+    not persisted: every start checks the whole journal prefix, so a
+    restored journal prefix is adopted again. The first catch-up's refresh
+    already gives configured views their identities, so adoption covers
+    views it did not refresh: views no longer configured and views of held
+    accounts. Records without an account can only precede the checkpoint,
+    because catch-up already refuses them after it, and their INBOX rows
+    already exist. Adoption is logged and appends nothing on later restarts.
     Unlike `--initialize-storage`, adoption is automatic: it never creates an
     empty installation, and the plugin cannot serve a mailbox without an
     identity.
@@ -222,6 +229,11 @@ that the storage ID is the only UUIDv7 that `wyreboxd` generates.
 - **Explicit adoption command.** Rejected: the plugin fails closed without an
   identity, so every upgraded installation would be unusable until an
   operator ran it.
+- **Adoption completion marker in the catalog or journal.** Rejected: a
+  catalog marker lets DuckDB decide whether a journal step runs and survives
+  a restore of an earlier journal prefix, which must be adopted again; a
+  journal marker needs a new event type, and either marker trusts, rather
+  than checks, that every later mailbox was minted before its first record.
 
 ## Consequences And Known Gaps
 
@@ -230,8 +242,10 @@ that the storage ID is the only UUIDv7 that `wyreboxd` generates.
 - Downgrade after the first start of the new daemon (schema version 13 or the
   first identity record) is unsupported.
 - Deliveries for a new account append one extra journal record.
-- Startup rebuilds the registry from the journal, in addition to the existing
-  per-delivery full-journal duplicate scan.
+- Startup reads the journal once for the identity registry and adoption
+  together, in addition to the storage validation scan, both startup
+  catch-up passes, and the existing per-delivery full-journal duplicate
+  scan.
 - Out of scope: mailbox CREATE, RENAME, and DELETE; UIDVALIDITY policy for
   recreated mailboxes; RENAME INBOX and which mailbox keeps the GUID; view
   removal and re-add; streaming `MailboxIdentityAssigned` as a mail event;

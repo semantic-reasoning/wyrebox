@@ -179,6 +179,15 @@ def check_adr() -> None:
                            r"row, at the journal offset and sequence of the "
                            r"key's first identity record")
     assert_section_matches(sections, decision, r"Automatic startup adoption")
+    assert_section_matches(sections, decision,
+                           r"startup reads the journal prefix once for the "
+                           r"registry and adoption")
+    assert_section_matches(sections, decision,
+                           r"re-validates the last record the rebuild read "
+                           r"and reads only those records; otherwise it "
+                           r"reads nothing")
+    assert_section_matches(sections, decision,
+                           r"a restored journal prefix is adopted again")
     assert_section_matches(sections, decision, r"mailboxGuid @7 :Text")
     assert_section_matches(sections, decision,
                            r"`guid_128_from_uuid_string`")
@@ -198,10 +207,15 @@ def check_adr() -> None:
     assert_section_matches(sections, alternatives, r"GUID as `mailbox_id`")
     assert_section_matches(sections, alternatives,
                            r"Name-hash fallback in the plugin")
+    assert_section_matches(sections, alternatives,
+                           r"Adoption completion marker")
 
     gaps = "## Consequences And Known Gaps"
     assert_section_matches(sections, gaps, r"RENAME INBOX")
     assert_section_matches(sections, gaps, r"OBJECTID")
+    assert_section_matches(sections, gaps,
+                           r"Startup reads the journal once for the identity "
+                           r"registry and adoption together")
 
 
 def check_contracts() -> None:

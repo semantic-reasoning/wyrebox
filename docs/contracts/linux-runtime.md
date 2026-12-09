@@ -105,7 +105,9 @@ canonical state before clients observe normal service.
 Before the socket opens, `wyreboxd` also adopts mailbox GUIDs: it appends a
 `MailboxIdentityAssigned` record for every mailbox and derived view that has
 none, logs the adoption, and runs a catch-up pass that applies them. If that
-pass fails, startup fails. Later restarts adopt nothing
+pass fails, startup fails. Adoption takes its journal keys from the read
+that rebuilds the identity registry, so it reads only records appended after
+that read. Later restarts adopt nothing
 (`docs/adr/0008-daemon-minted-mailbox-guid.md`).
 
 Delivery materialization for an account held under
