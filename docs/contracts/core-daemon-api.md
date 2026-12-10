@@ -230,7 +230,12 @@ temporary. Only GUID requests fail. With the plugin configured as in
 STATUS without `X-GUID`, SELECT, FETCH, STORE, COPY, APPEND, SEARCH, and
 EXPUNGE keep working. Other Dovecot components that read the mailbox GUID, such
 as full-text search, replication, or doveadm lookups by GUID, may fail
-temporarily for the affected mailbox.
+temporarily for the affected mailbox. With `imap_metadata = yes`, GETMETADATA
+on a mailbox also needs its GUID and fails the same way. The plugin logs the
+first empty `mailboxGuid` of each mail storage (once per IMAP session with a
+single WyreBox namespace) as an error that names the mailbox and asks to
+upgrade `wyreboxd`, and later ones only at debug level; a non-canonical value
+is logged on every request that needs the GUID.
 
 Additional Dovecot status fields, such as message counts, unseen counts,
 highest MODSEQ, special-use attributes, subscription state, or namespace policy
