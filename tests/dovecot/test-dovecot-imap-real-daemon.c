@@ -1904,8 +1904,9 @@ test_guid_stable_across_sessions_restart_and_replay (
  * STATUS response GUID to @mailbox_guid.
  */
 static void
-run_imap_with_daemon_guid (ImapRealDaemonFixture *fixture,
-    const char *mailbox_guid, const char *commands, ImapSession *session)
+run_imap_with_daemon_guid_settings (ImapRealDaemonFixture *fixture,
+    const char *mailbox_guid, const char *list_settings, const char *commands,
+    ImapSession *session)
 {
     g_autofree char *relay_path = g_build_filename (fixture->root, "run",
             "guid-relay.sock", NULL);
@@ -1914,13 +1915,21 @@ run_imap_with_daemon_guid (ImapRealDaemonFixture *fixture,
 
     relay = wyrebox_test_guid_relay_new (relay_path, fixture->socket_path,
             mailbox_guid);
-    config_path = write_wyrebox_config (fixture, relay_path);
+    config_path = write_dovecot_config (fixture, relay_path, list_settings);
     run_imap (config_path, commands, session);
 
     /* A GUID failure must be an IMAP error, never an imap process abort. */
     g_assert_null (strstr (session->errors, "Panic"));
     g_assert_null (strstr (session->errors, "assertion failed"));
     g_assert_nonnull (strstr (session->output, "\r\nz OK"));
+}
+
+static void
+run_imap_with_daemon_guid (ImapRealDaemonFixture *fixture,
+    const char *mailbox_guid, const char *commands, ImapSession *session)
+{
+    run_imap_with_daemon_guid_settings (fixture, mailbox_guid,
+        WYREBOX_LIST_SETTINGS, commands, session);
 }
 
 /*
@@ -1972,6 +1981,49 @@ test_empty_daemon_guid_fails_only_guid_requests (
     g_assert_nonnull (strstr (session.output, "\r\nk OK"));
     g_assert_nonnull (strstr (session.output, "\r\nl OK"));
     g_assert_nonnull (strstr (session.output, "\r\nm NO [UNAVAILABLE]"));
+}
+
+/*
+ * The empty GUID is a deployment condition of the daemon, not of a mailbox:
+ * the "upgrade wyreboxd" error is logged once per mail storage while every
+ * GUID request still fails. imap_metadata lets GETMETADATA reach the GUID.
+ */
+static void
+test_empty_daemon_guid_logs_once (ImapRealDaemonFixture *fixture,
+    gconstpointer user_data)
+{
+    const char *const failing[] = { "a", "b", "c", "d", "e", "h" };
+    g_auto (ImapSession) session = { 0 };
+
+    (void)user_data;
+
+    run_imap_with_daemon_guid_settings (fixture, "",
+        WYREBOX_LIST_SETTINGS "imap_metadata = yes\n",
+        "a STATUS INBOX (X-GUID)\r\n"
+        "b STATUS Projects (X-GUID)\r\n"
+        "c STATUS INBOX (X-GUID)\r\n"
+        "d GETMETADATA INBOX /private/comment\r\n"
+        "e GETMETADATA Projects /private/comment\r\n"
+        "f LIST \"\" \"*\" RETURN (STATUS (X-GUID))\r\n"
+        "g SELECT INBOX\r\n"
+        "h STATUS INBOX (X-GUID)\r\n"
+        "i STATUS Projects (MESSAGES)\r\n"
+        "j FETCH 1 (FLAGS)\r\n"
+        "z LOGOUT\r\n", &session);
+
+    for (gsize i = 0; i < G_N_ELEMENTS (failing); i++) {
+        g_autofree char *tagline = g_strdup_printf ("\r\n%s NO [UNAVAILABLE]",
+                failing[i]);
+
+        g_assert_nonnull (strstr (session.output, tagline));
+    }
+    g_assert_nonnull (strstr (session.output, "\r\nf OK"));
+    g_assert_nonnull (strstr (session.output, "\r\ng OK"));
+    g_assert_nonnull (strstr (session.output, "\r\ni OK"));
+    g_assert_nonnull (strstr (session.output, "\r\nj OK"));
+    g_assert_null (strstr (session.output, "X-GUID "));
+    g_assert_cmpuint (count_occurrences (session.errors, "upgrade wyreboxd"),
+        ==, 1);
 }
 
 /*
@@ -2166,6 +2218,9 @@ main (int argc, char **argv)
     g_test_add ("/dovecot/imap/empty-daemon-guid-fails-only-guid-requests",
         ImapRealDaemonFixture, NULL, fixture_set_up,
         test_empty_daemon_guid_fails_only_guid_requests, fixture_tear_down);
+    g_test_add ("/dovecot/imap/empty-daemon-guid-logs-once",
+        ImapRealDaemonFixture, NULL, fixture_set_up,
+        test_empty_daemon_guid_logs_once, fixture_tear_down);
     g_test_add ("/dovecot/imap/invalid-daemon-guid-is-server-error",
         ImapRealDaemonFixture, NULL, fixture_set_up,
         test_invalid_daemon_guid_is_server_error, fixture_tear_down);

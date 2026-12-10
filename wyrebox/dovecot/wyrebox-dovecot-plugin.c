@@ -40,6 +40,11 @@ struct wyrebox_dovecot_storage
     struct mail_storage storage;
     const char *socket_path;
     const char *account_identity;
+    /*
+     * Set by the first empty-GUID error of this storage. Later ones log at
+     * debug level and still fail the request; it is never reset.
+     */
+    gboolean missing_guid_logged;
 };
 
 typedef struct
@@ -1651,15 +1656,25 @@ wyrebox_dovecot_mailbox_rename (struct mailbox *src, struct mailbox *dest)
  * Dovecot's parser also accepts braces, missing hyphens, and uppercase, so the
  * canonical text check runs first. Every failure sets a temporary mailbox
  * error and returns -1: mailbox_get_metadata() asserts that a successful
- * GUID lookup never returns an empty GUID.
+ * GUID lookup never returns an empty GUID. An empty GUID means wyreboxd is
+ * too old, so only the first one per storage is logged as an error.
  */
 static int
 wyrebox_dovecot_guid_from_daemon_text (struct mailbox *box, const char *text,
     guid_128_t guid_r)
 {
+    struct wyrebox_dovecot_storage *storage =
+        (struct wyrebox_dovecot_storage *)box->storage;
+
     if (text == NULL || *text == '\0') {
-        e_error (box->event, "WyreBox daemon reported no GUID for mailbox "
-            "%s; upgrade wyreboxd", box->vname);
+        if (!storage->missing_guid_logged) {
+            e_error (box->event, "WyreBox daemon reported no GUID for "
+                "mailbox %s; upgrade wyreboxd", box->vname);
+            storage->missing_guid_logged = TRUE;
+        } else {
+            e_debug (box->event, "WyreBox daemon reported no GUID for "
+                "mailbox %s", box->vname);
+        }
         mail_storage_set_error (box->storage, MAIL_ERROR_UNAVAILABLE,
             "WyreBox mailbox identity is unavailable");
         return -1;
