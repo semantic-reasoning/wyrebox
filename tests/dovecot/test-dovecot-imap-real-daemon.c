@@ -1974,7 +1974,10 @@ test_empty_daemon_guid_fails_only_guid_requests (
     g_assert_nonnull (strstr (session.output, "\r\nm NO [UNAVAILABLE]"));
 }
 
-/* A GUID that is not canonical UUIDv7 text is a temporary server error. */
+/*
+ * A GUID that is not canonical UUIDv7 text is a temporary server error. Each
+ * request that needs the GUID logs the offending value.
+ */
 static void
 test_invalid_daemon_guid_is_server_error (ImapRealDaemonFixture *fixture,
     gconstpointer user_data)
@@ -1993,6 +1996,8 @@ test_invalid_daemon_guid_is_server_error (ImapRealDaemonFixture *fixture,
     (void)user_data;
 
     for (gsize i = 0; i < G_N_ELEMENTS (invalid); i++) {
+        g_autofree char *logged = g_strdup_printf ("WyreBox daemon reported "
+                "an invalid mailbox GUID: %s\n", invalid[i]);
         g_auto (ImapSession) session = { 0 };
 
         run_imap_with_daemon_guid (fixture, invalid[i],
@@ -2003,6 +2008,7 @@ test_invalid_daemon_guid_is_server_error (ImapRealDaemonFixture *fixture,
         g_assert_nonnull (strstr (session.output, "\r\nb OK"));
         g_assert_nonnull (strstr (session.output, "\r\nc NO [SERVERBUG]"));
         g_assert_null (strstr (session.output, "X-GUID "));
+        g_assert_cmpuint (count_occurrences (session.errors, logged), ==, 2);
     }
 }
 
