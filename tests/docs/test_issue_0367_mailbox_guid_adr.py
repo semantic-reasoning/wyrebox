@@ -293,6 +293,17 @@ def check_contracts() -> None:
                            r"mailboxes, and LIST, STATUS without `X-GUID`, "
                            r"SELECT, FETCH, STORE, COPY, APPEND, SEARCH, and "
                            r"EXPUNGE keep working")
+    assert_section_matches(api, "## Mailbox List Select Operation Contract",
+                           r"logs the first empty `mailboxGuid` of each mail "
+                           r"storage \(once per IMAP session with a single "
+                           r"WyreBox namespace\) as an error .* upgrade "
+                           r"`wyreboxd`, and later ones only at debug level; "
+                           r"a non-canonical value is logged on every request "
+                           r"that needs the GUID")
+    assert_section_matches(api, "## Mailbox List Select Operation Contract",
+                           r"With `imap_metadata = yes`, GETMETADATA on a "
+                           r"mailbox also needs its GUID and fails the same "
+                           r"way")
     errors = section_map(read(CONTRACTS / "error-model.md"))
     assert_section_matches(errors, "## Dovecot Visible Mapping",
                            r"empty `mailboxGuid` returns "
