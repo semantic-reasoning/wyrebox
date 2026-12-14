@@ -584,6 +584,51 @@ test_catch_up_with_held_account_schedules_retry (Fixture *fixture,
     wyrebox_daemon_delivery_materialization_stop (materialization);
 }
 
+/*
+ * Two INBOX rows whose names differ only in case, neither named exactly
+ * INBOX, leave account-b without a single INBOX (#323): its deliveries are
+ * held, naming both rows, while account-a still materializes.
+ */
+static void
+test_inbox_case_variants_hold_account (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autoptr (WyreboxDaemonDeliveryMaterialization) materialization = NULL;
+    g_auto (WyreboxEmlIngestResult) held = { 0 };
+    g_auto (WyreboxEmlIngestResult) healthy = { 0 };
+    g_autoptr (GError) error = NULL;
+
+    exec_catalog_sql (fixture->catalog_path,
+        "INSERT INTO accounts (account_id) VALUES ('account-b');");
+    exec_catalog_sql (fixture->catalog_path,
+        "INSERT INTO mailboxes ("
+        "mailbox_id, account_id, imap_name, is_selectable, is_visible"
+        ") VALUES ('inbox-b', 'account-b', 'inbox', TRUE, TRUE),"
+        "('legacy-b', 'account-b', 'Inbox', TRUE, TRUE);");
+    ingest (fixture, "simple-crlf.eml", "delivery-1", "account-b", &held);
+    ingest (fixture, "duplicate-message-id.eml", "delivery-2", "account-a",
+        &healthy);
+    materialization = new_materialization (fixture, fixture->catalog_path);
+
+    g_test_expect_message (NULL, G_LOG_LEVEL_WARNING,
+        "*delivery materialization held account account-b*"
+        "differ only in case*inbox-b (inbox)*legacy-b (Inbox)*");
+    g_assert_true (wyrebox_daemon_delivery_materialization_catch_up (
+            materialization, &error));
+    g_assert_no_error (error);
+    g_test_assert_expected_messages ();
+
+    assert_status (materialization,
+        WYREBOX_DAEMON_DELIVERY_MATERIALIZATION_STATE_HELD, 1, 5000,
+        "account-b");
+    g_assert_cmpuint (account_membership_count (fixture->catalog_path,
+        "account-b"), ==, 0);
+    g_assert_cmpuint (inbox_uid (fixture->catalog_path, "account-a",
+        &healthy), ==, 1);
+
+    wyrebox_daemon_delivery_materialization_stop (materialization);
+}
+
 static void
 test_held_account_does_not_block_later_deliveries (Fixture *fixture,
     gconstpointer user_data)
@@ -1472,6 +1517,11 @@ main (int argc, char **argv)
         "aborted-post-ingest-pass-keeps-holds",
         Fixture, NULL, (void (*)(Fixture *, gconstpointer)) fixture_set_up,
         test_aborted_post_ingest_pass_keeps_holds,
+        (void (*)(Fixture *, gconstpointer)) fixture_tear_down);
+    g_test_add ("/daemon/delivery-materialization/"
+        "inbox-case-variants-hold-account",
+        Fixture, NULL, (void (*)(Fixture *, gconstpointer)) fixture_set_up,
+        test_inbox_case_variants_hold_account,
         (void (*)(Fixture *, gconstpointer)) fixture_tear_down);
     g_test_add ("/daemon/delivery-materialization/aborted-pass-schedules-retry",
         Fixture, NULL, (void (*)(Fixture *, gconstpointer)) fixture_set_up,

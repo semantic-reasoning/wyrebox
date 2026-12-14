@@ -359,11 +359,16 @@ gchar *wyrebox_delivery_materializer_inbox_fallback_id (
 /*
  * Resolves the mailbox id of @account_id's INBOX: the id of its existing
  * INBOX row, or wyrebox_delivery_materializer_inbox_fallback_id() when the
- * account has no INBOX row yet. Deliveries are materialized into this id, so
- * identities minted for an INBOX use it as their namespace id.
+ * account has no INBOX row yet. The row named exactly `INBOX` is the INBOX;
+ * without one, the single row whose name equals `INBOX` ignoring ASCII case
+ * is. Visibility is not considered: a hidden or unselectable INBOX row is
+ * still the INBOX, and materializing into it fails. Deliveries are
+ * materialized into this id, so identities minted for an INBOX use it as
+ * their namespace id.
  *
  * Fails with G_IO_ERROR_FAILED when the lookup fails and with
- * G_IO_ERROR_INVALID_DATA when the INBOX row is malformed.
+ * G_IO_ERROR_INVALID_DATA when the INBOX row is malformed or when, without
+ * an exact `INBOX` row, several rows' names differ from it only in case.
  *
  * @out_mailbox_id: (out) (transfer full): the resolved mailbox id.
  */

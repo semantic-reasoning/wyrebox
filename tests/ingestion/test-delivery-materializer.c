@@ -1150,6 +1150,157 @@ test_apply_to_inbox_reuses_existing_inbox_row (void)
 }
 
 static void
+seed_account_mailboxes (const gchar *path, const gchar *values)
+{
+    TestDuckdbFixture duckdb = { 0 };
+    g_autofree gchar *sql = g_strconcat ("INSERT INTO mailboxes ("
+            "mailbox_id, account_id, imap_name, is_selectable, is_visible"
+            ") VALUES ", values, ";", NULL);
+
+    open_duckdb_fixture (path, &duckdb);
+    execute_sql (duckdb.connection,
+        "INSERT INTO accounts (account_id) VALUES ('account-1');");
+    execute_sql (duckdb.connection, sql);
+    close_duckdb_fixture (&duckdb);
+}
+
+/* IMAP INBOX is case-insensitive (#323): reuse the row, keep its name. */
+static void
+test_apply_to_inbox_reuses_inbox_row_of_any_case (void)
+{
+    const gchar *const names[] = { "Inbox", "inbox", "iNbOx" };
+
+    for (gsize i = 0; i < G_N_ELEMENTS (names); i++) {
+        g_autofree gchar *path = create_bootstrap_catalog ();
+        g_autofree gchar *values = g_strdup_printf ("('mailbox-inbox', "
+                "'account-1', '%s', TRUE, TRUE)", names[i]);
+        g_autofree gchar *materializer_id = NULL;
+        g_autoptr (GError) error = NULL;
+        g_autoptr (WyreboxDeliveryMaterializer) materializer = NULL;
+        g_auto (WyreboxDeliveryProjectionList) projection = { 0 };
+        TestDuckdbFixture duckdb = { 0 };
+
+        append_projection_record (&projection, "sha256:first", 101, 1001, 11,
+            1);
+        seed_account_mailboxes (path, values);
+
+        materializer = wyrebox_delivery_materializer_new_duckdb (path, &error);
+        g_assert_no_error (error);
+        g_assert_true (wyrebox_delivery_materializer_resolve_inbox_id (
+                materializer, "account-1", &materializer_id, &error));
+        g_assert_no_error (error);
+        g_assert_cmpstr (materializer_id, ==, "mailbox-inbox");
+        g_clear_object (&materializer);
+
+        apply_projection_to_account_inbox (path, "account-1", &projection);
+
+        open_duckdb_fixture (path, &duckdb);
+        assert_table_count (duckdb.connection, "mailboxes", 1);
+        assert_query_string (duckdb.connection,
+            "SELECT imap_name FROM mailboxes WHERE "
+            "mailbox_id = 'mailbox-inbox';", names[i]);
+        g_assert_cmpuint (query_uint64 (duckdb.connection,
+            "SELECT uid FROM mailbox_memberships WHERE "
+            "membership_id = 'mailbox:mailbox-inbox:journal:11:1';"), ==, 1);
+        close_duckdb_fixture (&duckdb);
+        remove_catalog (path);
+    }
+}
+
+/*
+ * As for SELECT, a row named exactly INBOX wins over its case variants, so an
+ * account that already has both keeps delivering where IMAP reads.
+ */
+static void
+test_apply_to_inbox_prefers_exact_inbox_row (void)
+{
+    g_autofree gchar *path = create_bootstrap_catalog ();
+    g_auto (WyreboxDeliveryProjectionList) projection = { 0 };
+    TestDuckdbFixture duckdb = { 0 };
+
+    append_projection_record (&projection, "sha256:first", 101, 1001, 11, 1);
+    seed_account_mailboxes (path,
+        "('mailbox-legacy', 'account-1', 'Inbox', TRUE, TRUE),"
+        "('mailbox-lower', 'account-1', 'inbox', TRUE, TRUE),"
+        "('mailbox-z', 'account-1', 'INBOX', TRUE, TRUE)");
+
+    apply_projection_to_account_inbox (path, "account-1", &projection);
+
+    open_duckdb_fixture (path, &duckdb);
+    assert_table_count (duckdb.connection, "mailboxes", 3);
+    g_assert_cmpuint (query_uint64 (duckdb.connection,
+        "SELECT uid FROM mailbox_memberships WHERE "
+        "membership_id = 'mailbox:mailbox-z:journal:11:1';"), ==, 1);
+    assert_table_count (duckdb.connection, "mailbox_memberships", 1);
+    close_duckdb_fixture (&duckdb);
+    remove_catalog (path);
+}
+
+/*
+ * Several rows whose names differ from INBOX only in ASCII case, and none
+ * named exactly INBOX, leave no single INBOX: delivery fails as invalid
+ * data, naming every row, and changes nothing.
+ */
+static void
+test_apply_to_inbox_rejects_inbox_case_variants (void)
+{
+    g_autofree gchar *path = create_bootstrap_catalog ();
+    g_autoptr (GError) error = NULL;
+    g_autoptr (WyreboxDeliveryMaterializer) materializer = NULL;
+    g_auto (WyreboxDeliveryProjectionList) projection = { 0 };
+    TestDuckdbFixture duckdb = { 0 };
+
+    append_projection_record (&projection, "sha256:first", 101, 1001, 11, 1);
+    seed_account_mailboxes (path,
+        "('mailbox-lower', 'account-1', 'inbox', TRUE, TRUE),"
+        "('mailbox-legacy', 'account-1', 'Inbox', TRUE, TRUE)");
+
+    materializer = wyrebox_delivery_materializer_new_duckdb (path, &error);
+    g_assert_no_error (error);
+    g_assert_false (wyrebox_delivery_materializer_apply_to_inbox (materializer,
+        "account-1", &projection, &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+    g_assert_nonnull (strstr (error->message, "account-1"));
+    g_assert_nonnull (strstr (error->message, "differ only in case"));
+    g_assert_nonnull (strstr (error->message, "mailbox-legacy (Inbox)"));
+    g_assert_nonnull (strstr (error->message, "mailbox-lower (inbox)"));
+    g_clear_object (&materializer);
+
+    open_duckdb_fixture (path, &duckdb);
+    assert_table_count (duckdb.connection, "mailboxes", 2);
+    assert_table_count (duckdb.connection, "mailbox_memberships", 0);
+    assert_table_count (duckdb.connection, "mailbox_uid_state", 0);
+    close_duckdb_fixture (&duckdb);
+    remove_catalog (path);
+}
+
+/*
+ * Only ASCII case is ignored. DuckDB lower() folds U+0130 to 'i', so the
+ * dotted capital I must not make a lookalike count as INBOX.
+ */
+static void
+test_resolve_inbox_id_ignores_non_ascii_lookalikes (void)
+{
+    g_autofree gchar *path = create_bootstrap_catalog ();
+    g_autofree gchar *mailbox_id = NULL;
+    g_autoptr (GError) error = NULL;
+    g_autoptr (WyreboxDeliveryMaterializer) materializer = NULL;
+
+    seed_account_mailboxes (path,
+        "('mailbox-dotted', 'account-1', '\xc4\xb0NBOX', TRUE, TRUE),"
+        "('mailbox-dotless', 'account-1', '\xc4\xb1nbox', TRUE, TRUE)");
+
+    materializer = wyrebox_delivery_materializer_new_duckdb (path, &error);
+    g_assert_no_error (error);
+    g_assert_true (wyrebox_delivery_materializer_resolve_inbox_id (
+            materializer, "account-1", &mailbox_id, &error));
+    g_assert_no_error (error);
+    g_assert_cmpstr (mailbox_id, ==, "inbox:account-1");
+    g_clear_object (&materializer);
+    remove_catalog (path);
+}
+
+static void
 test_reapply_projection_is_idempotent (void)
 {
     g_autofree gchar *path = create_bootstrap_catalog ();
@@ -2360,6 +2511,60 @@ test_message_appended_creates_unmaterialized_inbox (void)
     remove_catalog (path);
 }
 
+/*
+ * A journaled APPEND to the fallback INBOX id must not create a second INBOX
+ * when the account's INBOX is an existing row of another case.
+ */
+static void
+test_message_appended_refuses_fallback_beside_inbox_variant (void)
+{
+    g_autofree gchar *path = create_bootstrap_catalog ();
+    g_autoptr (GError) error = NULL;
+    WyreboxMessageAppendedPayload payload;
+    TestDuckdbFixture duckdb = { 0 };
+
+    seed_account_mailboxes (path,
+        "('mailbox-legacy', 'account-1', 'Inbox', TRUE, TRUE)");
+    payload = message_appended_payload ("inbox:account-1", 1, 1,
+            "sha256:first", 101);
+    g_assert_false (apply_message_appended (path, &payload, 11, 1, TRUE,
+        &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+    g_assert_nonnull (strstr (error->message, "mailbox-legacy"));
+
+    open_duckdb_fixture (path, &duckdb);
+    assert_table_count (duckdb.connection, "mailboxes", 1);
+    assert_table_count (duckdb.connection, "mailbox_memberships", 0);
+    close_duckdb_fixture (&duckdb);
+    remove_catalog (path);
+}
+
+/* An ambiguous INBOX refuses the APPEND too, and changes nothing. */
+static void
+test_message_appended_refuses_ambiguous_inbox (void)
+{
+    g_autofree gchar *path = create_bootstrap_catalog ();
+    g_autoptr (GError) error = NULL;
+    WyreboxMessageAppendedPayload payload;
+    TestDuckdbFixture duckdb = { 0 };
+
+    seed_account_mailboxes (path,
+        "('mailbox-legacy', 'account-1', 'Inbox', TRUE, TRUE),"
+        "('mailbox-lower', 'account-1', 'inbox', TRUE, TRUE)");
+    payload = message_appended_payload ("inbox:account-1", 1, 1,
+            "sha256:first", 101);
+    g_assert_false (apply_message_appended (path, &payload, 11, 1, TRUE,
+        &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+    g_assert_nonnull (strstr (error->message, "differ only in case"));
+
+    open_duckdb_fixture (path, &duckdb);
+    assert_table_count (duckdb.connection, "mailboxes", 2);
+    assert_table_count (duckdb.connection, "mailbox_memberships", 0);
+    close_duckdb_fixture (&duckdb);
+    remove_catalog (path);
+}
+
 static void
 test_message_appended_reapply_is_idempotent (void)
 {
@@ -3172,6 +3377,24 @@ main (int argc, char **argv)
         test_apply_to_inbox_creates_account_inbox);
     g_test_add_func ("/ingestion/delivery-materializer/inbox-reused",
         test_apply_to_inbox_reuses_existing_inbox_row);
+    g_test_add_func ("/ingestion/delivery-materializer/"
+        "inbox-reused-whatever-its-case",
+        test_apply_to_inbox_reuses_inbox_row_of_any_case);
+    g_test_add_func ("/ingestion/delivery-materializer/"
+        "inbox-case-variants-rejected",
+        test_apply_to_inbox_rejects_inbox_case_variants);
+    g_test_add_func ("/ingestion/delivery-materializer/"
+        "inbox-exact-row-wins-over-case-variants",
+        test_apply_to_inbox_prefers_exact_inbox_row);
+    g_test_add_func ("/ingestion/delivery-materializer/"
+        "inbox-ignores-non-ascii-lookalikes",
+        test_resolve_inbox_id_ignores_non_ascii_lookalikes);
+    g_test_add_func ("/ingestion/delivery-materializer/"
+        "message-appended-refuses-fallback-beside-inbox-variant",
+        test_message_appended_refuses_fallback_beside_inbox_variant);
+    g_test_add_func ("/ingestion/delivery-materializer/"
+        "message-appended-refuses-ambiguous-inbox",
+        test_message_appended_refuses_ambiguous_inbox);
     g_test_add_func (
         "/ingestion/delivery-materializer/inbox-without-checkpoint",
         test_apply_to_inbox_without_checkpoint_keeps_checkpoint);
