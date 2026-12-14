@@ -114,6 +114,22 @@ bind_varchar (duckdb_prepared_statement statement, idx_t index,
 }
 
 static gboolean
+bind_boolean (duckdb_prepared_statement statement, idx_t index,
+    gboolean value, GError **error)
+{
+    if (duckdb_bind_boolean (statement, index, value) == DuckDBSuccess)
+        return TRUE;
+
+    g_set_error (error,
+        G_IO_ERROR,
+        G_IO_ERROR_FAILED,
+        "DuckDB mailbox catalog boolean bind failed at index "
+        "%" G_GUINT64_FORMAT,
+        (guint64)index);
+    return FALSE;
+}
+
+static gboolean
 execute_statement (duckdb_prepared_statement statement, duckdb_result *result,
     GError **error)
 {
@@ -333,6 +349,34 @@ append_list_rows (WyreboxDaemonMailboxCatalogDuckDB *catalog,
     return TRUE;
 }
 
+/*
+ * IMAP INBOX is case-insensitive (#323). The SQL lower() also folds non-ASCII
+ * letters such as U+0130, so only names equal to INBOX ignoring ASCII case
+ * are kept. A row named exactly INBOX wins over its case variants; several
+ * variants without it stay ambiguous.
+ */
+static void
+keep_account_inbox_rows (GPtrArray *rows)
+{
+    for (guint i = 0; i < rows->len; i++) {
+        MailboxCatalogSelectRow *row = g_ptr_array_index (rows, i);
+
+        if (g_strcmp0 (row->mailbox_name, "INBOX") == 0) {
+            g_ptr_array_steal_index (rows, i);
+            g_ptr_array_set_size (rows, 0);
+            g_ptr_array_add (rows, row);
+            return;
+        }
+    }
+
+    for (guint i = rows->len; i > 0; i--) {
+        MailboxCatalogSelectRow *row = g_ptr_array_index (rows, i - 1);
+
+        if (g_ascii_strcasecmp (row->mailbox_name, "INBOX") != 0)
+            g_ptr_array_remove_index (rows, i - 1);
+    }
+}
+
 static gboolean
 select_rows_by_selector (WyreboxDaemonMailboxCatalogDuckDB *catalog,
     gboolean by_name, const gchar *account_id, const gchar *selector,
@@ -393,7 +437,7 @@ select_rows_by_selector (WyreboxDaemonMailboxCatalogDuckDB *catalog,
         "LEFT JOIN mailbox_memberships mm ON mm.account_id = m.account_id "
         "AND mm.mailbox_id = m.mailbox_id AND mm.is_visible = TRUE "
         "WHERE m.account_id = ? AND m.is_visible = TRUE "
-        "AND m.imap_name = ? "
+        "AND (m.imap_name = ? OR (? AND lower(m.imap_name) = 'inbox')) "
         "GROUP BY m.mailbox_id, m.imap_name, mus.uidvalidity, mus.uidnext, "
         "m.is_selectable, mi.mailbox_guid "
         "UNION ALL "
@@ -421,12 +465,16 @@ select_rows_by_selector (WyreboxDaemonMailboxCatalogDuckDB *catalog,
     g_auto (duckdb_prepared_statement) statement = NULL;
     g_auto (duckdb_result) result = { 0 };
     const gchar *sql = by_name ? by_name_sql : by_id_sql;
+    /* Views cannot be named INBOX in any case (daemon config). */
+    gboolean is_inbox = by_name && g_ascii_strcasecmp (selector, "INBOX") == 0;
+    idx_t index = 1;
 
     if (!prepare_statement (catalog, sql, &statement, error) ||
-        !bind_varchar (statement, 1, account_id, error) ||
-        !bind_varchar (statement, 2, selector, error) ||
-        !bind_varchar (statement, 3, account_id, error) ||
-        !bind_varchar (statement, 4, selector, error) ||
+        !bind_varchar (statement, index++, account_id, error) ||
+        !bind_varchar (statement, index++, selector, error) ||
+        (by_name && !bind_boolean (statement, index++, is_inbox, error)) ||
+        !bind_varchar (statement, index++, account_id, error) ||
+        !bind_varchar (statement, index++, selector, error) ||
         !execute_statement (statement, &result, error))
         return FALSE;
 
@@ -461,6 +509,9 @@ select_rows_by_selector (WyreboxDaemonMailboxCatalogDuckDB *catalog,
             WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY;
         g_ptr_array_add (rows, select_row);
     }
+
+    if (is_inbox)
+        keep_account_inbox_rows (rows);
 
     return TRUE;
 }
