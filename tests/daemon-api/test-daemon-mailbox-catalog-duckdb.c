@@ -738,6 +738,107 @@ test_non_canonical_guid_is_invalid_data (void)
     (void)g_remove (path);
 }
 
+/*
+ * Opens a catalog whose account-1 has one ordinary mailbox per name, with ids
+ * mb-0, mb-1, ... and GUID suffixes 30, 31, ...
+ */
+static WyreboxDaemonMailboxCatalogDuckDB *
+open_catalog_with_mailboxes (const gchar *path, const gchar *const *names)
+{
+    g_autoptr (GError) error = NULL;
+    g_auto (duckdb_database) database = NULL;
+    g_auto (duckdb_connection) connection = NULL;
+    WyreboxDaemonMailboxCatalogDuckDB *catalog = NULL;
+
+    bootstrap_catalog (path);
+    g_assert_cmpint (duckdb_open (path, &database), ==, DuckDBSuccess);
+    g_assert_cmpint (duckdb_connect (database, &connection), ==, DuckDBSuccess);
+    exec_sql (connection, "INSERT INTO accounts (account_id) VALUES "
+        "('account-1');");
+    for (guint i = 0; names[i] != NULL; i++) {
+        g_autofree gchar *sql = g_strdup_printf (
+            "INSERT INTO mailboxes (mailbox_id, account_id, imap_name, "
+            "is_selectable, is_visible) VALUES "
+            "('mb-%u', 'account-1', '%s', TRUE, TRUE);"
+            "INSERT INTO mailbox_uid_state (account_id, namespace_kind, "
+            "namespace_id, uidnext, uidvalidity) VALUES "
+            "('account-1', 'mailbox', 'mb-%u', 1, %u);"
+            "INSERT INTO mailbox_identities (account_id, namespace_kind, "
+            "namespace_id, mailbox_guid, journal_offset, journal_sequence) "
+            "VALUES ('account-1', 'mailbox', 'mb-%u', "
+            "'01890a5d-ac96-7000-8000-0000000000%u', %u, %u);",
+            i, names[i], i, 30 + i, i, 30 + i, i + 1, i + 1);
+
+        exec_sql (connection, sql);
+    }
+    duckdb_disconnect (&connection);
+    duckdb_close (&database);
+
+    catalog = wyrebox_daemon_mailbox_catalog_duckdb_new (path, &error);
+    g_assert_no_error (error);
+    g_assert_nonnull (catalog);
+    return catalog;
+}
+
+/*
+ * IMAP INBOX is case-insensitive (#323). An exact INBOX row wins; otherwise
+ * the single row whose name equals INBOX ignoring ASCII case is selected.
+ */
+static void
+test_select_inbox_ignores_ascii_case (void)
+{
+    const gchar *const only_variant[] = { "Inbox", NULL };
+    const gchar *const exact_and_variant[] = { "Inbox", "INBOX", NULL };
+    const gchar *const two_variants[] = { "Inbox", "inbox", NULL };
+    /* DuckDB lower() folds U+0130 to 'i'; U+0131 stays distinct. */
+    const gchar *const lookalikes[] = {
+        "\xc4\xb0NBOX", "\xc4\xb1nbox", NULL
+    };
+
+    {
+        g_autofree gchar *path = create_temp_catalog_path ();
+        g_autoptr (WyreboxDaemonMailboxCatalogDuckDB) catalog =
+            open_catalog_with_mailboxes (path, only_variant);
+
+        assert_select (catalog, NULL, "INBOX",
+            WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY, "mb-0", "Inbox",
+            GUID ("30"), 30, 1, 0);
+        assert_select (catalog, NULL, "inbox",
+            WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY, "mb-0", "Inbox",
+            GUID ("30"), 30, 1, 0);
+        (void)g_remove (path);
+    }
+    {
+        g_autofree gchar *path = create_temp_catalog_path ();
+        g_autoptr (WyreboxDaemonMailboxCatalogDuckDB) catalog =
+            open_catalog_with_mailboxes (path, exact_and_variant);
+
+        assert_select (catalog, NULL, "INBOX",
+            WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY, "mb-1", "INBOX",
+            GUID ("31"), 31, 1, 0);
+        assert_select (catalog, NULL, "inbox",
+            WYREBOX_DAEMON_MAILBOX_LIST_ENTRY_ORDINARY, "mb-1", "INBOX",
+            GUID ("31"), 31, 1, 0);
+        (void)g_remove (path);
+    }
+    {
+        g_autofree gchar *path = create_temp_catalog_path ();
+        g_autoptr (WyreboxDaemonMailboxCatalogDuckDB) catalog =
+            open_catalog_with_mailboxes (path, two_variants);
+
+        assert_select_error (catalog, NULL, "INBOX", G_IO_ERROR_EXISTS);
+        (void)g_remove (path);
+    }
+    {
+        g_autofree gchar *path = create_temp_catalog_path ();
+        g_autoptr (WyreboxDaemonMailboxCatalogDuckDB) catalog =
+            open_catalog_with_mailboxes (path, lookalikes);
+
+        assert_select_error (catalog, NULL, "INBOX", G_IO_ERROR_NOT_FOUND);
+        (void)g_remove (path);
+    }
+}
+
 int
 main (int argc, char **argv)
 {
@@ -765,6 +866,9 @@ main (int argc, char **argv)
     g_test_add_func ("/wyrebox/daemon/mailbox-catalog-duckdb/"
         "non-canonical-guid-is-invalid-data",
         test_non_canonical_guid_is_invalid_data);
+    g_test_add_func ("/wyrebox/daemon/mailbox-catalog-duckdb/"
+        "select-inbox-ignores-ascii-case",
+        test_select_inbox_ignores_ascii_case);
 
     return g_test_run ();
 }
