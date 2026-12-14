@@ -979,23 +979,27 @@ wyrebox_delivery_materializer_list_derived_views (
                error);
 }
 
-gboolean
-wyrebox_delivery_materializer_resolve_inbox_id (
-    WyreboxDeliveryMaterializer *self, const gchar *account_id,
-    gchar **out_mailbox_id, GError **error)
+/*
+ * Finds @account_id's INBOX the way SELECT does (#323): the row named exactly
+ * INBOX, otherwise the one row whose name equals INBOX ignoring ASCII case,
+ * otherwise the fallback id and name. Several case variants without an exact
+ * row are ambiguous. SQL lower() also folds non-ASCII letters such as U+0130,
+ * so the rows it returns are checked again in C.
+ */
+static gboolean
+materializer_lookup_inbox (WyreboxDeliveryMaterializer *self,
+    const gchar *account_id, gchar **out_mailbox_id, gchar **out_imap_name,
+    GError **error)
 {
     g_auto (duckdb_prepared_statement) statement = NULL;
     g_auto (duckdb_result) result = { 0 };
-    char *value = NULL;
-
-    g_return_val_if_fail (WYREBOX_IS_DELIVERY_MATERIALIZER (self), FALSE);
-    g_return_val_if_fail (account_id != NULL, FALSE);
-    g_return_val_if_fail (out_mailbox_id != NULL, FALSE);
-    g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
+    g_autoptr (GPtrArray) ids = g_ptr_array_new_with_free_func (g_free);
+    g_autoptr (GPtrArray) names = g_ptr_array_new_with_free_func (g_free);
 
     if (!materializer_prepare (self,
-        "SELECT mailbox_id FROM mailboxes WHERE account_id = ? "
-        "AND imap_name = 'INBOX';", &statement, error) ||
+        "SELECT mailbox_id, imap_name FROM mailboxes WHERE account_id = ? "
+        "AND lower(imap_name) = 'inbox' ORDER BY mailbox_id;", &statement,
+        error) ||
         !bind_varchar (statement, 1, account_id, error))
         return FALSE;
 
@@ -1010,25 +1014,76 @@ wyrebox_delivery_materializer_resolve_inbox_id (
         return FALSE;
     }
 
-    if (duckdb_row_count (&result) == 0) {
-        *out_mailbox_id =
-            wyrebox_delivery_materializer_inbox_fallback_id (account_id);
-        return TRUE;
+    for (idx_t row = 0; row < duckdb_row_count (&result); row++) {
+        char *id = duckdb_value_varchar (&result, 0, row);
+        char *name = duckdb_value_varchar (&result, 1, row);
+        gboolean malformed = id == NULL || name == NULL;
+
+        if (!malformed && g_ascii_strcasecmp (name, "INBOX") == 0) {
+            g_ptr_array_add (ids, g_strdup (id));
+            g_ptr_array_add (names, g_strdup (name));
+        }
+        duckdb_free (id);
+        duckdb_free (name);
+        if (malformed) {
+            g_set_error (error,
+                G_IO_ERROR,
+                G_IO_ERROR_INVALID_DATA,
+                "INBOX mailbox for %s is malformed", account_id);
+            return FALSE;
+        }
     }
 
-    if (duckdb_row_count (&result) == 1)
-        value = duckdb_value_varchar (&result, 0, 0);
-    if (value == NULL) {
+    for (guint i = 0; ids->len > 1 && i < names->len; i++) {
+        if (strcmp (g_ptr_array_index (names, i), "INBOX") == 0) {
+            g_ptr_array_add (ids, g_ptr_array_steal_index (ids, i));
+            g_ptr_array_add (names, g_ptr_array_steal_index (names, i));
+            g_ptr_array_remove_range (ids, 0, ids->len - 1);
+            g_ptr_array_remove_range (names, 0, names->len - 1);
+        }
+    }
+
+    if (ids->len > 1) {
+        g_autoptr (GString) rows = g_string_new (NULL);
+
+        for (guint i = 0; i < ids->len; i++)
+            g_string_append_printf (rows, "%s%s (%s)", i > 0 ? ", " : "",
+                (const gchar *)g_ptr_array_index (ids, i),
+                (const gchar *)g_ptr_array_index (names, i));
         g_set_error (error,
             G_IO_ERROR,
             G_IO_ERROR_INVALID_DATA,
-            "INBOX mailbox for %s is ambiguous or malformed", account_id);
+            "account %s has %u INBOX mailboxes whose names differ only in "
+            "case: %s", account_id, ids->len, rows->str);
         return FALSE;
     }
 
-    *out_mailbox_id = g_strdup (value);
-    duckdb_free (value);
+    if (ids->len == 0) {
+        *out_mailbox_id =
+            wyrebox_delivery_materializer_inbox_fallback_id (account_id);
+        if (out_imap_name != NULL)
+            *out_imap_name = g_strdup ("INBOX");
+        return TRUE;
+    }
+
+    *out_mailbox_id = g_ptr_array_steal_index (ids, 0);
+    if (out_imap_name != NULL)
+        *out_imap_name = g_ptr_array_steal_index (names, 0);
     return TRUE;
+}
+
+gboolean
+wyrebox_delivery_materializer_resolve_inbox_id (
+    WyreboxDeliveryMaterializer *self, const gchar *account_id,
+    gchar **out_mailbox_id, GError **error)
+{
+    g_return_val_if_fail (WYREBOX_IS_DELIVERY_MATERIALIZER (self), FALSE);
+    g_return_val_if_fail (account_id != NULL, FALSE);
+    g_return_val_if_fail (out_mailbox_id != NULL, FALSE);
+    g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
+
+    return materializer_lookup_inbox (self, account_id, out_mailbox_id, NULL,
+               error);
 }
 
 static gboolean
@@ -1115,6 +1170,7 @@ wyrebox_delivery_materializer_apply_to_inbox_full (WyreboxDeliveryMaterializer
     gboolean advance_checkpoint, GError **error)
 {
     g_autofree gchar *mailbox_id = NULL;
+    g_autofree gchar *imap_name = NULL;
 
     g_return_val_if_fail (WYREBOX_IS_DELIVERY_MATERIALIZER (self), FALSE);
     g_return_val_if_fail (account_id != NULL, FALSE);
@@ -1125,10 +1181,11 @@ wyrebox_delivery_materializer_apply_to_inbox_full (WyreboxDeliveryMaterializer
     if (!materializer_query (self, "BEGIN TRANSACTION;", error))
         return FALSE;
 
-    if (!wyrebox_delivery_materializer_resolve_inbox_id (self, account_id,
-        &mailbox_id, error) ||
+    /* An existing INBOX keeps its stored name; it is never renamed. */
+    if (!materializer_lookup_inbox (self, account_id, &mailbox_id, &imap_name,
+        error) ||
         !materializer_apply_in_transaction (self, account_id, mailbox_id,
-        "INBOX", projection, advance_checkpoint, error)) {
+        imap_name, projection, advance_checkpoint, error)) {
         materializer_rollback_quietly (self);
         return FALSE;
     }
@@ -2012,6 +2069,19 @@ materializer_ensure_append_destination (WyreboxDeliveryMaterializer *self,
                 G_IO_ERROR_INVALID_DATA,
                 "append destination mailbox %s/%s is not materialized",
                 payload->account_id, payload->mailbox_id);
+            return FALSE;
+        }
+
+        g_clear_pointer (&inbox_id, g_free);
+        if (!materializer_lookup_inbox (self, payload->account_id, &inbox_id,
+            NULL, error))
+            return FALSE;
+        if (strcmp (payload->mailbox_id, inbox_id) != 0) {
+            g_set_error (error,
+                G_IO_ERROR,
+                G_IO_ERROR_INVALID_DATA,
+                "append destination %s/%s is not the account's INBOX %s",
+                payload->account_id, payload->mailbox_id, inbox_id);
             return FALSE;
         }
 
