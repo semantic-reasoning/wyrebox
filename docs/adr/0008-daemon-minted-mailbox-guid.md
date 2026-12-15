@@ -176,7 +176,11 @@ that the storage ID is the only UUIDv7 that `wyreboxd` generates.
     views it did not refresh: views no longer configured and views of held
     accounts. Records without an account can only precede the checkpoint,
     because catch-up already refuses them after it, and their INBOX rows
-    already exist. Adoption is logged and appends nothing on later restarts.
+    already exist. The INBOX of an account whose catalog cannot resolve it,
+    such as several rows whose names differ from `INBOX` only in case
+    (#323), is skipped with a warning: delivery materialization holds the
+    account, and its INBOX identity is minted once the catalog is fixed.
+    Adoption is logged and appends nothing on later restarts.
     Unlike `--initialize-storage`, adoption is automatic: it never creates an
     empty installation, and the plugin cannot serve a mailbox without an
     identity.

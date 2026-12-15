@@ -196,6 +196,20 @@ object root from backup, unchanged, and the next retry materializes the
 account. Raw objects are shared by content, so one bad object can hold several
 accounts. The checkpoint stays just before the earliest held delivery.
 
+Another hold cause is several INBOX rows whose names differ only in case, none
+named exactly `INBOX`; the warning names each `mailbox_id` and name. With
+`wyreboxd` stopped, rename all but one, for example `UPDATE mailboxes SET
+imap_name = 'Inbox (old)' WHERE mailbox_id = '<id>';`. A renamed row keeps its
+mailbox id, UIDs and GUID. Until then, every delivery to the account is
+deferred, and Postfix bounces it after its queue lifetime, unless the account's
+`inbox:<account>` INBOX already has a GUID; then deliveries are journaled and
+held. `wyreboxd` still starts, logging `mailbox identity adoption skipped the
+INBOX of account <account>: <error>`. A case variant next to a row named
+exactly `INBOX` does not hold the account, but IMAP shows only the `INBOX` row;
+rename the variant the same way to make it visible. Mailbox rows added directly
+to the catalog are not journaled, so a catalog rebuilt from the journal does
+not have them.
+
 Recovery:
 
 - `wyreboxd` retries automatically: the first retry runs after 5 s, each
