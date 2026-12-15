@@ -724,6 +724,12 @@ test(
 )
 
 test(
+  'docs issue 0323 inbox case',
+  python,
+  args: files('tests/docs/test_issue_0323_inbox_case.py'),
+)
+
+test(
   'docs issue 0367 daemon minted mailbox guid adr',
   python,
   args: files('tests/docs/test_issue_0367_mailbox_guid_adr.py'),

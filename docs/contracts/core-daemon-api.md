@@ -161,6 +161,19 @@ materialization or catalog preparation failure exits with `EX_DATAERR` when it
 is permanent and `EX_TEMPFAIL` when it is transient
 (`docs/adr/0003-delivery-materialization-isolation.md`).
 
+The account's INBOX is the catalog mailbox named `INBOX` as IMAP compares it:
+the row named exactly `INBOX` if there is one, otherwise the single row whose
+name equals `INBOX` ignoring ASCII case, which is reused under its stored name
+and id. Several such rows and no exact `INBOX` row make the INBOX ambiguous
+until all but one are renamed (`docs/contracts/linux-runtime.md`):
+materialization holds the account, startup skips its INBOX identity with a
+warning, deliveries to the account fail temporarily before they are journaled
+unless its `inbox:<account>` id already has a mailbox identity, and APPENDs to
+that fallback id always fail temporarily. Names that match only through
+non-ASCII case folding, such as `İNBOX`, are not the INBOX. Delivery does not
+consider visibility: a hidden or unselectable INBOX row is still the INBOX, and
+the account is held.
+
 ## Mailbox List Select Operation Contract
 
 Mailbox LIST and SELECT are the first Dovecot-facing LIST and SELECT calls over
@@ -202,6 +215,11 @@ for IMAP serving. The selected-mailbox state includes at minimum:
 - mailbox GUID;
 - `UIDVALIDITY`; and
 - `UIDNEXT`.
+
+SELECT and STATUS by a name equal to `INBOX` ignoring ASCII case open the
+account INBOX by the same rule as delivery and return its stored name; several
+case variants without an exact `INBOX` row are ambiguous. LIST returns stored
+names unchanged; the Dovecot plugin shows any ASCII case of `INBOX` as `INBOX`.
 
 The mailbox GUID is the UUIDv7 minted by `wyreboxd` on a write path or at
 startup (`docs/adr/0008-daemon-minted-mailbox-guid.md`); LIST and SELECT never
