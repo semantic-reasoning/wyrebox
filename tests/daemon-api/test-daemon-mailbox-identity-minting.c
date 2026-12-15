@@ -707,6 +707,44 @@ test_adoption_reaches_held_account (Fixture *fixture, gconstpointer user_data)
         "account-1:inbox:account-1 account-1:sent-1");
 }
 
+/*
+ * An INBOX the catalog cannot resolve, here two case variants and no row
+ * named exactly INBOX (#323), is skipped with a warning instead of failing
+ * startup: delivery materialization holds that account (ADR 0003).
+ */
+static void
+test_adoption_skips_ambiguous_inbox (Fixture *fixture,
+    gconstpointer user_data)
+{
+    g_autofree gchar *identities = NULL;
+
+    fixture->whole_journal = GPOINTER_TO_INT (user_data);
+    deliver_unminted (fixture, "delivery-1", "account-1");
+    fixture_close (fixture);
+    exec_catalog_sql (fixture->catalog_path,
+        "INSERT OR IGNORE INTO accounts (account_id) VALUES ('account-1');"
+        "INSERT INTO mailboxes (mailbox_id, account_id, imap_name, "
+        "is_selectable, is_visible) VALUES "
+        "('mb-a', 'account-1', 'Inbox', TRUE, TRUE),"
+        "('mb-b', 'account-1', 'inbox', TRUE, TRUE);");
+    fixture_open (fixture);
+
+    g_test_expect_message (NULL, G_LOG_LEVEL_WARNING,
+        "mailbox identity adoption skipped the INBOX of account account-1*"
+        "differ only in case*");
+    g_assert_cmpuint (adopt (fixture), ==, 2);
+    g_test_assert_expected_messages ();
+
+    identities = catalog_identities (fixture);
+    g_assert_cmpstr (identities, ==, "");
+    g_assert_true (wyrebox_mailbox_identity_minter_lookup (fixture->minter,
+        "account-1", WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX, "mb-a",
+        NULL));
+    g_assert_false (wyrebox_mailbox_identity_minter_lookup (fixture->minter,
+        "account-1", WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX,
+        "inbox:account-1", NULL));
+}
+
 static void
 test_adoption_refuses_unusable_account (Fixture *fixture,
     gconstpointer user_data)
@@ -1423,6 +1461,12 @@ main (int argc, char **argv)
         test_adoption_uses_seeded_inbox_id);
     ADD_MINTING_TEST ("adoption-reaches-held-account",
         test_adoption_reaches_held_account);
+    ADD_MINTING_TEST ("adoption-skips-ambiguous-inbox",
+        test_adoption_skips_ambiguous_inbox);
+    g_test_add ("/daemon/mailbox-identity-minting/"
+        "adoption-of-whole-journal-skips-ambiguous-inbox", Fixture,
+        GINT_TO_POINTER (TRUE), fixture_set_up,
+        test_adoption_skips_ambiguous_inbox, fixture_tear_down);
     ADD_MINTING_TEST ("adoption-refuses-unusable-account",
         test_adoption_refuses_unusable_account);
     ADD_MINTING_TEST ("adoption-restart-does-not-read-journal",
