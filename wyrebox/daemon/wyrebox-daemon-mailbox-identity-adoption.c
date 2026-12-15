@@ -10,13 +10,14 @@
 
 /*
  * A failed INBOX resolution is G_IO_ERROR_BUSY, so a delivery is retried,
- * except that with @keep_invalid_data an inconsistent catalog stays
- * G_IO_ERROR_INVALID_DATA, which fails startup instead of restarting it.
+ * except that with @out_unresolved an inconsistent catalog stays
+ * G_IO_ERROR_INVALID_DATA and sets *@out_unresolved, which startup adoption
+ * skips with a warning.
  */
 static gboolean
 mint_inbox (WyreboxMailboxIdentityMinter *minter,
     WyreboxDaemonDeliveryMaterialization *materialization,
-    const gchar *account_id, gboolean keep_invalid_data,
+    const gchar *account_id, gboolean *out_unresolved,
     gboolean *out_appended, GError **error)
 {
     g_autofree gchar *fallback_id = NULL;
@@ -35,9 +36,12 @@ mint_inbox (WyreboxMailboxIdentityMinter *minter,
 
     if (!wyrebox_daemon_delivery_materialization_resolve_inbox_id (
             materialization, account_id, &mailbox_id, &local_error)) {
-        gboolean invalid_data = keep_invalid_data &&
+        gboolean invalid_data = out_unresolved != NULL &&
             g_error_matches (local_error, G_IO_ERROR,
                 G_IO_ERROR_INVALID_DATA);
+
+        if (invalid_data)
+            *out_unresolved = TRUE;
 
         g_set_error (error,
             G_IO_ERROR,
@@ -66,7 +70,7 @@ wyrebox_daemon_mailbox_identity_mint_delivery_inbox (
     g_return_val_if_fail (account_id != NULL, FALSE);
     g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
 
-    return mint_inbox (minter, materialization, account_id, FALSE, NULL,
+    return mint_inbox (minter, materialization, account_id, NULL, NULL,
                error);
 }
 
@@ -145,12 +149,27 @@ adopt_mailbox (Adoption *adoption, const gchar *account_id,
         return FALSE;
 
     if (g_strcmp0 (mailbox_id, fallback_id) == 0) {
+        g_autoptr (GError) inbox_error = NULL;
+        gboolean unresolved = FALSE;
+
         if (g_hash_table_contains (adoption->inbox_accounts, account_id))
             return TRUE;
-        if (!mint_inbox (adoption->minter, adoption->materialization,
-            account_id, TRUE, &appended, error))
-            return FALSE;
         g_hash_table_add (adoption->inbox_accounts, g_strdup (account_id));
+        if (!mint_inbox (adoption->minter, adoption->materialization,
+            account_id, &unresolved, &appended, &inbox_error)) {
+            /*
+             * Delivery materialization holds an account whose INBOX the
+             * catalog cannot resolve (ADR 0003), so startup goes on; the
+             * identity is minted once the catalog is fixed.
+             */
+            if (!unresolved) {
+                g_propagate_error (error, g_steal_pointer (&inbox_error));
+                return FALSE;
+            }
+            g_warning ("mailbox identity adoption skipped the INBOX of "
+                "account %s: %s", account_id, inbox_error->message);
+            return TRUE;
+        }
     } else if (!wyrebox_mailbox_identity_minter_ensure (adoption->minter,
         account_id, WYREBOX_MAILBOX_IDENTITY_NAMESPACE_MAILBOX, mailbox_id,
         &appended, NULL, error)) {

@@ -103,12 +103,15 @@ gboolean wyrebox_daemon_mailbox_identity_mint_derived_view (
  * instead.
  * Each account's INBOX is resolved at most once.
  *
+ * An INBOX the catalog cannot resolve consistently, such as several rows
+ * whose names differ from INBOX only in case, gets no identity and is
+ * logged as a warning; delivery materialization holds that account.
+ *
  * Fails with G_IO_ERROR_INVALID_DATA for a key that can never have an
- * identity (an empty or non-UTF-8 account, mailbox or view id) and for an
- * INBOX the catalog cannot resolve consistently, and otherwise with the
- * errors of the catalog lookup, the journal reader, the payload decoders and
- * wyrebox_mailbox_identity_minter_ensure(). Identities appended before a
- * failure stay durable.
+ * identity (an empty or non-UTF-8 account, mailbox or view id), and
+ * otherwise with the errors of the catalog lookup, the journal reader, the
+ * payload decoders and wyrebox_mailbox_identity_minter_ensure(). Identities
+ * appended before a failure stay durable.
  */
 gboolean wyrebox_daemon_mailbox_identity_adopt (
     WyreboxMailboxIdentityMinter *minter,
